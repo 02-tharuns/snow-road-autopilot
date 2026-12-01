@@ -65,6 +65,55 @@ lane-marking-based car.
 **AI automation:** the whole driving task (seeing, deciding and steering) runs with no human, and the normally manual job of
 labelling training data is automated too.
 
+### Workflow at a Glance
+
+The project has **two phases**: the AI is **trained once**, then the car **drives** with it 20 times per simulated
+second. CARLA has no snow on roads, so snow is **painted onto the camera image**; the AI only ever sees that painted image.
+
+```
+PHASE 1: TRAINING (once, offline)                 PHASE 2: DRIVING (every 50 ms of simulated time)
+
+CARLA autopilot drives 5 towns                    Camera image (CARLA)
+        ↓                                                 ↓
+Save image + automatic label per frame            Paint snow on it
+        ↓                                                 ↓
+Fine-tune SegFormer, adding random snow           AI marks own lane / road / markings / roadside
+        ↓                                                 ↓
+Trained model  ─────────────────────────────►     Top-down map → lane centre (Bézier + road edges + lane memory)
+                                                          ↓      (GPS route takes over at junctions)
+                                                  Steering + speed → car moves → next frame
+```
+
+**Phase 1: training**
+1. `run_collect.bat` restarts CARLA for each town and runs `sim/collect_data.py`: a car drives on autopilot and every
+   0.25 s saves the clean image, CARLA's per-pixel tags, and an **automatic label** (own lane from the road map, road,
+   markings). No manual labelling. Town02 is kept out for testing. `run_collect_bends.bat` adds bend/corner frames.
+2. `perception/train.py` fine-tunes SegFormer-B0. `perception/dataset.py` paints **random snow** on every image (so each
+   image is seen clear and snowy) and adds the **roadside** class from the tags. Models built in stages:
+   `baseline` (clear only, used by the conventional car) → `snow` → `snow_bends` → **`snow_roadside`** (final).
+
+**Phase 2: one frame of driving** (`demo/run_demo.py`)
+1. CARLA steps the world; it waits for our code, so a slow AI never makes the driving worse.
+2. `sim/snow.py` paints snow (schedule or the live slider).
+3. `perception/infer.py` runs the AI → a class for every pixel.
+4. `lanes/birdseye.py` turns that into a top-down map in metres.
+5. `lanes/estimator.py` finds the lane centre: follows the AI's own lane, fits **Bézier curves** (`lanes/bezier.py`),
+   finds the **road edges**, and uses **lane memory** when the AI's lane looks wrong.
+6. `sim/route.py` (our car only): through junctions, follow the GPS-style route from the road map.
+7. `control/controllers.py`: pure-pursuit steering and PID speed (slower in snow, before bends, in junctions).
+8. Scoring (never used for driving) checks the car against its route lane → IN LANE / LEFT THE LANE.
+9. The frame is drawn (chase camera, AI view, top-down view, HUD) and written to the video.
+
+**The two cars run the same loop**; only the model (`baseline` vs `snow_roadside`), the lane finding (`--lanes markings`
+vs `--lanes ego`) and junction navigation (camera only vs GPS route) differ.
+
+**Not in Git** (on the RTX 5060 laptop only): trained models (`models/`), training data (`C:\Pulsemo\data`), demo videos,
+CARLA and the Python environment. What every file in the repository does: see [10. Repository Structure](#10-repository-structure).
+
+**Demo day:** double-click `run_gui.bat` → **Start CARLA** (wait for the green dot) → Car **Both**, Town02 or Town07,
+start point 7, live window on → **Run demo** → drag **Snow %** while our car drives and press `o` for the AI view →
+results table and side-by-side video appear.
+
 ---
 
 ## 4. Architecture
