@@ -219,15 +219,18 @@ def main():
                     help="lane-centre smoothing over time 0..1 (share of the old estimate kept; was 0.5)")
     ap.add_argument("--a-lat", type=float, default=1.0,
                     help="allowed sideways acceleration in bends, m/s^2 (lower = slower in bends; was 1.5)")
-    ap.add_argument("--route", default="straight",
+    ap.add_argument("--route", default="auto",
                     help="what to do at junctions: straight, random, left, right, a list like 'left,straight', "
-                         "or none (camera only, no navigation at junctions)")
+                         "or none (camera only, no navigation at junctions). auto (default): straight for our car, "
+                         "none for the conventional car (--lanes markings)")
     ap.add_argument("--nav-enter", type=float, default=10.0,
                     help="start following the navigation route this many m before a junction")
     ap.add_argument("--junction-speed", type=float, default=15.0, help="speed limit inside junctions, km/h")
     ap.add_argument("--keep-right", type=float, default=0.7,
                     help="ignore the AI own lane when it is this many m left of the remembered lane position")
     args = ap.parse_args()
+    if args.route == "auto":            # the conventional car is a classic lane-keeping system: camera only
+        args.route = "none" if args.lanes == "markings" else "straight"
 
     label = args.label or ("Ground truth" if args.model == "gt" else os.path.basename(args.model.rstrip("\\/")))
     video_path = args.video or "demo_" + re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower() + ".mp4"
@@ -283,7 +286,8 @@ def main():
             route = Route(start_wp, length=args.duration * args.speed / 3.6 + 150,
                           chooser=TurnChooser(args.route, seed=args.seed + 1000))
             print(f"route: {len(route)} m, {len(route.turns)} junction(s)"
-                  + (": " + ", ".join(k for _, k, _ in route.turns) if route.turns else ""))
+                  + (": " + ", ".join(k for _, k, _ in route.turns) if route.turns else "")
+                  + ("  (navigation OFF: camera only)" if args.route == "none" else ""))
             was_nav = False
             writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (1280, 720))
 

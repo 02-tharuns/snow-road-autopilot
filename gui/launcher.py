@@ -72,6 +72,8 @@ def demo_command(car, town, seed, duration, clear_dist, snow_end, snow_delay, sn
                  route="straight"):
     """Command line for one demo run (same as typing it in cmd)."""
     label = f"{car['name']} {town} seed{seed}"
+    if car["lanes"] == "markings":
+        route = "none"                     # conventional car: classic lane keeping, camera only, no navigation
     cmd = [python_exe(), "-m", "demo.run_demo",
            "--model", car["model"], "--lanes", car["lanes"],
            "--town", town, "--seed", str(seed),
@@ -184,7 +186,7 @@ class Launcher(tk.Tk):
         ttk.Spinbox(box, from_=15, to=60, increment=5, textvariable=self.speed, width=8) \
             .grid(row=5, column=1, sticky="w", pady=2)
         self.route = tk.StringVar(value=list(ROUTES)[0])
-        ttk.Label(box, text="At junctions").grid(row=6, column=0, sticky="w")
+        ttk.Label(box, text="At junctions\n(our car)").grid(row=6, column=0, sticky="w")
         ttk.Combobox(box, textvariable=self.route, values=list(ROUTES), state="readonly", width=26)             .grid(row=6, column=1, columnspan=2, sticky="w", pady=2)
         self.clear_dist = tk.DoubleVar()
 

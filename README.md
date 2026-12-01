@@ -382,6 +382,9 @@ car following its GPS, the car gets a **navigation route** from CARLA's road map
 - **From 10 m before a junction until 4 m after it, the car follows the route** (same pure-pursuit controller,
   ≤ 15 km/h). HUD: "Lane found from: navigation route: left (junction)" and "GPS: next junction left in 23 m".
 - **After the junction** the lane logic starts fresh on the new road (lane memory is relearned there).
+- **The conventional car stays camera-only** (no navigation, `--route none`), as a classic lane-keeping system.
+  `--route auto` (the default) picks `straight` for our car and `none` for the conventional car; the launcher always
+  runs the conventional car without navigation.
 
 Offline check on a test map with a 4-way junction: straight, left and right are each driven correctly, ≤ 0.5 m from the
 route lane.
