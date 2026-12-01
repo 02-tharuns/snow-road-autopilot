@@ -8,6 +8,9 @@ Run from the snowdrive folder, with CARLA running:
 --model gt uses the perfect simulator labels instead of the AI: use it to test steering before
 the models are trained. Runs with the same --seed use the same start point, weather and snow schedule.
 Each run writes a video (default demo_<label>.mp4). Keys: q / Esc = stop early.
+
+Junctions: the car follows a navigation route (--route straight | random | left | right | "left,straight,..." | none)
+from the road map through junctions, like a car following its GPS, and steers by camera + AI everywhere else.
 """
 import argparse
 import math
@@ -22,8 +25,9 @@ import numpy as np
 
 from control.controllers import PurePursuit, SpeedPID, curve_speed
 from lanes.birdseye import BirdsEye
-from lanes.estimator import LaneEstimator
+from lanes.estimator import LaneEstimator, _resample
 from sim import common as C
+from sim.route import Route, TurnChooser
 from sim.snow import SnowRenderer
 
 FPS = 20
@@ -51,35 +55,6 @@ def pick_spawn(world_map, spawn_points, rng, clear_dist=250.0):
             good.append(sp)
     print(f"{len(good)} spawn points with {clear_dist:.0f} m of road and no junction ahead")
     return rng.choice(good) if good else rng.choice(spawn_points)
-
-
-class StartLaneTracker:
-    """Scoring only (never used for driving): follows the lane the car STARTED in along the map, so moving into
-    any other lane - a neighbouring lane or the oncoming lane - shows up as a large offset."""
-
-    def __init__(self, world_map, vehicle):
-        self.wp = world_map.get_waypoint(vehicle.get_location(), project_to_road=True,
-                                         lane_type=carla.LaneType.Driving)
-
-    @staticmethod
-    def _dist(wp, loc):
-        return wp.transform.location.distance(loc)
-
-    def update(self, vehicle):
-        """Returns (offset from the starting lane's centre in m, + = right, lane width)."""
-        loc = vehicle.get_location()
-        for _ in range(60):                                   # advance along the lane up to the car
-            nxt = self.wp.next(0.5)
-            if not nxt:
-                break
-            best = min(nxt, key=lambda w: self._dist(w, loc))   # at a split, follow the branch the car took
-            if self._dist(best, loc) < self._dist(self.wp, loc):
-                self.wp = best
-            else:
-                break
-        d = loc - self.wp.transform.location
-        rv = self.wp.transform.get_right_vector()
-        return d.x * rv.x + d.y * rv.y, self.wp.lane_width
 
 
 def snow_schedule(t, start, end, ramp, delay):
@@ -244,9 +219,18 @@ def main():
                     help="lane-centre smoothing over time 0..1 (share of the old estimate kept; was 0.5)")
     ap.add_argument("--a-lat", type=float, default=1.0,
                     help="allowed sideways acceleration in bends, m/s^2 (lower = slower in bends; was 1.5)")
+    ap.add_argument("--route", default="auto",
+                    help="what to do at junctions: straight, random, left, right, a list like 'left,straight', "
+                         "or none (camera only, no navigation at junctions). auto (default): straight for our car, "
+                         "none for the conventional car (--lanes markings)")
+    ap.add_argument("--nav-enter", type=float, default=10.0,
+                    help="start following the navigation route this many m before a junction")
+    ap.add_argument("--junction-speed", type=float, default=15.0, help="speed limit inside junctions, km/h")
     ap.add_argument("--keep-right", type=float, default=0.7,
                     help="ignore the AI own lane when it is this many m left of the remembered lane position")
     args = ap.parse_args()
+    if args.route == "auto":            # the conventional car is a classic lane-keeping system: camera only
+        args.route = "none" if args.lanes == "markings" else "straight"
 
     label = args.label or ("Ground truth" if args.model == "gt" else os.path.basename(args.model.rstrip("\\/")))
     video_path = args.video or "demo_" + re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower() + ".mp4"
@@ -297,7 +281,14 @@ def main():
 
             for _ in range(10):
                 world.tick()
-            scorer = StartLaneTracker(world_map, vehicle)
+            start_wp = world_map.get_waypoint(vehicle.get_location(), project_to_road=True,
+                                              lane_type=carla.LaneType.Driving)
+            route = Route(start_wp, length=args.duration * args.speed / 3.6 + 150,
+                          chooser=TurnChooser(args.route, seed=args.seed + 1000))
+            print(f"route: {len(route)} m, {len(route.turns)} junction(s)"
+                  + (": " + ", ".join(k for _, k, _ in route.turns) if route.turns else "")
+                  + ("  (navigation OFF: camera only)" if args.route == "none" else ""))
+            was_nav = False
             writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (1280, 720))
 
             live = LiveControls(show=not args.no_show)
@@ -324,6 +315,31 @@ def main():
                     cls_map, _ = perception.predict(front_snowy)
                 lane = estimator.update(cls_map)
 
+                # ---- navigation: the route (road map, like GPS) takes over through junctions
+                tf = vehicle.get_transform()
+                route.update(tf.location.x, tf.location.y)
+                in_nav, dist_j, _ = route.junction_state(enter=args.nav_enter)
+                if args.route == "none":                          # camera only: no navigation help
+                    in_nav, dist_j = False, float("inf")
+                nxt_turn = route.next_turn()
+                if in_nav:
+                    path = route.local_path(tf.location.x, tf.location.y, tf.rotation.yaw)
+                    turn_txt = nxt_turn[0] if nxt_turn else "straight"
+                    lane = dict(lane, center=path, left=None, right=None, source=f"navigation route: {turn_txt} (junction)")
+                    was_nav = True
+                else:
+                    if was_nav:                                   # new road after the junction: start fresh
+                        estimator.center = _resample(route.local_path(tf.location.x, tf.location.y, tf.rotation.yaw))
+                        estimator.mem_l = estimator.mem_r = None
+                        estimator.lost = 0
+                        was_nav = False
+                    if lane["center"] is not None and dist_j < 30.0:   # don't look past the coming junction
+                        c = lane["center"]
+                        sarc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(c, axis=0), axis=1))])
+                        keep = sarc <= dist_j + 2.0
+                        if keep.sum() >= 4:
+                            lane = dict(lane, center=c[keep])
+
                 # ---- control
                 speed = C.vehicle_speed(vehicle)
                 s = pp.steer(lane["center"], speed)
@@ -331,6 +347,8 @@ def main():
                 target = args.speed / 3.6 * (1.0 - 0.4 * level)
                 if lane["center"] is None or lane["source"].startswith("lost"):
                     target = min(target, 3.0)
+                if in_nav:
+                    target = min(target, args.junction_speed / 3.6)
                 v_curve = curve_speed(lane["center"], a_lat=args.a_lat)                     # slow down BEFORE sharp bends
                 if v_curve is not None:
                     target = min(target, v_curve)
@@ -338,7 +356,7 @@ def main():
                 vehicle.apply_control(carla.VehicleControl(throttle=throttle, brake=brake, steer=steer_cmd))
 
                 # ---- ground-truth scoring (not used for driving)
-                offset, lane_w = scorer.update(vehicle)
+                offset, lane_w = route.offset(tf.location.x, tf.location.y)
                 dist += speed / FPS
                 in_lane = abs(offset) < lane_w / 2 - 0.4
                 if in_lane:
@@ -362,6 +380,10 @@ def main():
                 canvas = np.vstack([top, np.hstack([bev_img, panel])])
                 x0 = bev_img.shape[1] + 25
                 text(canvas, label, (x0, 410), 1.0, (0, 220, 255), 2)
+                if nxt_turn is not None and args.route != "none":
+                    kind, dturn = nxt_turn
+                    nav_txt = f"GPS: {kind.upper()} now" if in_nav else f"GPS: next junction {kind} in {dturn:.0f} m"
+                    text(canvas, nav_txt, (1280 - 330, 410), 0.6, (255, 200, 120), 2)
                 text(canvas, f"Snow level: {level * 100:3.0f}%" + (" (manual)" if live.manual else ""), (x0, 455))
                 bx = x0 + (370 if live.manual else 260)
                 cv2.rectangle(canvas, (bx, 440), (bx + 300, 458), (90, 90, 90), -1)
@@ -392,6 +414,9 @@ def main():
 
                 if not live.show_frame(canvas):
                     print("stopped by user")
+                    break
+                if route.finished():
+                    print("end of the planned route")
                     break
                 if collisions or (departed_at is not None and off_time > 4.0):
                     for _ in range(FPS * 2):                       # show the failure for 2 more seconds
