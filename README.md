@@ -17,6 +17,9 @@ measured from CARLA's map (not used for driving).
 | Town04 highway, start A (75 s) | 217 m, then **left the lane** at 37 s | **476 m, never left the lane** |
 | Town04 highway, start B (75 s) | 306 m, then **left the lane** at 58 s | **479 m, never left the lane** |
 | Town02 town roads incl. a 90° corner (35 s), **a town never seen in training** | 145 m, then **left the lane** at 33 s | **203 m, never left the lane** |
+| Town02, another start (seed 3, 35 s), incl. a junction | not run | **186 m, never left the lane** (slows down at the junction) |
+| Town07 **rural** winding roads (seed 7, 40 s), **never seen in training** | not run | **188 m, never left the lane** |
+| Town07 rural, another start (seed 5, 40 s) | not run | **197 m, never left the lane** |
 
 | | Conventional lane keeping | Ours |
 |---|---|---|
@@ -66,37 +69,210 @@ labelling training data is automated too.
 
 ## 4. Architecture
 
+The system has three parts: an **offline training pipeline** (run once), the **driving loop** (runs 20 times per
+simulated second), and an optional **Alpamayo replay** for comparison.
+
+### 4.1 Overview
+
 ```mermaid
-flowchart TD
-    subgraph SIM["CARLA 0.9.15 simulator"]
-        RGB["Front RGB camera"]
-        SEM["Semantic camera<br/>(knows which pixels are road / lane lines)"]
-        CHASE["Chase camera (for the video)"]
-        CAR["Vehicle"]
+flowchart LR
+    subgraph OFF["① Training pipeline (offline, once)"]
+        direction TB
+        COL["Autopilot data collection<br/>6 towns + corner runs"]
+        DS[("Dataset<br/>12,239 + 2,500 frames<br/>image · semantic tags · label")]
+        TRN["Fine-tune SegFormer-B0<br/>snow added on the fly"]
+        MOD[("Trained model<br/>models/snow_roadside")]
+        COL --> DS --> TRN --> MOD
     end
 
-    RGB --> SNOW
-    SEM --> SNOW
-    SNOW["Snow generator<br/>covers road + sidewalks,<br/>hides lane markings"]
-
-    SNOW -->|"snowy image (what the car sees)"| SEG
-
-    subgraph AI["Perception (AI)"]
-        SEG["Fine-tuned SegFormer-B0<br/>→ road · own lane · lane markings · roadside objects"]
+    subgraph LOOP["② Driving loop (every 50 ms of simulated time)"]
+        direction TB
+        CAM["CARLA cameras"] --> SNW["Snow generator"] --> PER["AI perception"]
+        PER --> LAN["Lane estimation<br/>Bézier + road edges + lane memory"]
+        LAN --> CTL["Controller"] --> VEH["Vehicle"]
+        VEH -. "next frame" .-> CAM
     end
 
-    SEG --> BEV["Bird's-eye view<br/>(top-down road map, metres)"]
-    BEV --> BEZ["Bézier lane estimation (SnowyLane method)<br/>own-lane boundaries → fit curves → shift inward<br/>check against road edges (from roadside objects)<br/>lane memory: hold the learned distance to the edges"]
-    BEZ --> CTRL["Controller<br/>pure pursuit (steering)<br/>PID (speed, slower in snow and curves)"]
-    CTRL -->|"steer / throttle / brake"| CAR
+    subgraph EVAL["③ Evaluation and output"]
+        direction TB
+        SCR["Scoring from CARLA map<br/>(not used for driving)"]
+        VID["Demo video + HUD"]
+        ALP["Alpamayo 2 Edge replay<br/>(WSL, optional)"]
+    end
 
-    SEM -.->|"automatic labels"| DATA[("Training dataset<br/>12,239 + 2,500 corner frames")]
-    RGB -.->|"clean images"| DATA
-    DATA -.->|"snow added on the fly · fine-tuning"| SEG
+    MOD ==> PER
+    VEH --> SCR
+    LAN --> VID
+    CAM -. "recorded drive" .-> ALP
 ```
 
-*Solid arrows run every simulation step (20 per simulated second). Dotted arrows are the training pipeline, run once
-before the demo. The conventional car uses the same pipeline, but its lane estimation only follows lane markings.*
+### 4.2 Driving loop in detail
+
+```mermaid
+flowchart TD
+    subgraph SIM["CARLA 0.9.15 · synchronous mode · 20 FPS"]
+        RGB["Front RGB camera<br/>640×360, 1.6 m high, pitched 8° down"]
+        SEM["Front semantic camera<br/>pixel tags: road, lane line, sidewalk, terrain..."]
+        CH["Chase camera + its semantic camera<br/>(video only)"]
+        VEH["Vehicle (Tesla Model 3)<br/>+ collision sensor"]
+        MAP["Road map / waypoints"]
+    end
+
+    SCHED["Snow schedule<br/>clear → 100 % over 12–25 s"]
+    RGB --> SNOW
+    SEM --> SNOW
+    SCHED --> SNOW
+    SNOW["Snow generator · sim/snow.py<br/>road → white with texture and shading<br/>lane lines fade out first<br/>sidewalks/terrain → bright snowbanks<br/>~35 ms per frame"]
+
+    SNOW -->|"snowy RGB image: the ONLY input the AI sees"| SEG
+
+    subgraph PERC["Perception (AI) · perception/infer.py"]
+        SEG["SegFormer-B0, fine-tuned<br/>~4 M parameters, GPU"]
+        CLS["Class map per pixel<br/>0 background · 1 road · 2 own lane<br/>3 lane marking · 4 roadside object"]
+        SEG --> CLS
+    end
+
+    CLS --> BEV["Bird's-eye view · lanes/birdseye.py<br/>inverse perspective mapping<br/>3–30 m ahead, ±15 m sideways, 10 cm cells"]
+
+    subgraph EST["Lane estimation · lanes/estimator.py (see 4.3)"]
+        MARCH["Lane marching<br/>follow own lane and whole road step by step"]
+        BZ["Bézier fit + inward shift<br/>(SnowyLane eq. 1–9) · lanes/bezier.py"]
+        EDGE["Road edges<br/>road ↔ roadside objects"]
+        MEM["Lane memory<br/>learned distance to left / right edge"]
+        DEC{"Trust the AI's<br/>own lane?"}
+        MARCH --> BZ --> DEC
+        MARCH --> EDGE --> MEM --> DEC
+        DEC --> SM["Temporal smoothing<br/>hold up to 1.5 s if lost"]
+    end
+    BEV --> MARCH
+
+    SM -->|"lane-centre path (x, y) in metres"| PP
+    SM --> CS
+
+    subgraph CTRL["Control · control/controllers.py"]
+        PP["Pure pursuit steering<br/>look-ahead 6–14 m, smoothed"]
+        CS["Curve speed limit<br/>sideways accel ≤ 1 m/s²"]
+        TGT["Target speed<br/>35 km/h × (1 − 0.4 × snow)<br/>3 m/s if lane lost"]
+        PID["Speed PID<br/>throttle / brake"]
+        CS --> TGT --> PID
+    end
+
+    PP -->|"steer"| VEH
+    PID -->|"throttle / brake"| VEH
+
+    VEH --> SCORE["Scoring · StartLaneTracker<br/>offset from the lane it STARTED in<br/>stop: 4 s out of lane or collision"]
+    MAP --> SCORE
+    CH --> VIDEO
+    SM --> VIDEO
+    SCORE --> VIDEO
+    VIDEO["Video writer · 1280×720<br/>chase cam · AI view · top-down · HUD"]
+```
+
+*The conventional car runs the same loop with the clear-trained model and `--lanes markings`: its lane estimation
+follows only painted lane markings (nearest marking each side, shifted half a lane width inward).*
+
+### 4.3 Lane decision (lane memory)
+
+```mermaid
+flowchart TD
+    IN["Bird's-eye class map"] --> A["March along the AI's own lane<br/>→ left/right boundaries → Bézier → lane centre"]
+    IN --> B["March along the whole road<br/>→ left/right road edges, keeping only edge points<br/>that are inside the camera view"]
+    B --> W{"Road width?"}
+    W -->|"&lt; 5 m: one lane"| E1["Edge estimate = road middle"]
+    W -->|"5–9 m: two-way road"| E2["Edge estimate = right edge − ¼ width"]
+    W -->|"&gt; 9 m: multi-lane"| E3["No edge estimate<br/>(edges can't tell which lane)"]
+
+    A --> C1{"Own lane covers<br/>the whole road?"}
+    C1 -->|"no"| C2{"Own lane in the<br/>left half of the road?"}
+    C2 -->|"no"| C3{"Own lane jumped<br/>&gt; 1 m to the left?"}
+    C3 -->|"no"| C4{"Own lane &gt; 0.7 m left of<br/>the remembered position?"}
+    C4 -->|"no"| OK["✔ Use the AI's own lane"]
+
+    C1 -->|"yes"| BAD["✘ Don't trust the AI's lane"]
+    C2 -->|"yes"| BAD
+    C3 -->|"yes"| BAD
+    C4 -->|"yes"| BAD
+
+    OK --> L{"Agrees with edge estimate<br/>and road is straight?"}
+    L -->|"yes"| LEARN["Learn: distance from lane centre<br/>to left edge and to right edge<br/>(slow average, ~1.5 s)"]
+
+    BAD --> M{"Distances<br/>remembered?"}
+    M -->|"yes"| HOLD["Hold the remembered distance to<br/>whichever edge is visible (L, R or both)<br/>HUD: road edge memory"]
+    M -->|"no"| GUESS["Use the edge estimate<br/>HUD: road edge (keep right)"]
+
+    LEARN -.-> C4
+    LEARN -.-> HOLD
+    E1 --> L
+    E2 --> L
+    E2 --> GUESS
+    E1 --> GUESS
+```
+
+*Why this is needed: the AI was trained that "own lane" means the lane the camera is in. When the car drifts, the AI's
+lane drifts with it, so the AI alone can never say "you are in the wrong lane". The road edges (from the roadside class)
+are the fixed reference.*
+
+### 4.4 Training pipeline
+
+```mermaid
+flowchart TD
+    subgraph COLLECT["Data collection · sim/collect_data.py"]
+        AP["CARLA autopilot<br/>random weather, respawn every 300 frames"]
+        TOWNS["Town01, 03, 04, 05, 10HD → training<br/>Town02 → held out for testing"]
+        BENDS["--bends run: only sharp bends and<br/>single-path corners (2,500 frames)"]
+        LBL["Automatic label per frame<br/>road · own lane (projected from the map) · lane marking"]
+        AP --> LBL
+        TOWNS --> AP
+        BENDS --> AP
+    end
+
+    LBL --> SAVE[("Saved per frame<br/>rgb/*.jpg · tags/*.png · label/*.png · meta.csv")]
+
+    subgraph DSET["Dataset · perception/dataset.py"]
+        RS["+ roadside class (4) made on the fly<br/>from semantic tags: guardrail, fence, wall,<br/>pole, sign, sidewalk, terrain, vegetation..."]
+        SN["+ snow at a random level<br/>15 % clear · 30 % heavy · rest 0.2–1.0"]
+        AUG["+ augmentation<br/>mirror · brightness/contrast · blur"]
+        RS --> SN --> AUG
+    end
+    SAVE --> RS
+
+    subgraph TRAIN["Fine-tuning · perception/train.py"]
+        PRE["SegFormer-B0 pre-trained on Cityscapes<br/>(real street scenes)"]
+        FT["AdamW · warm-up + cosine LR · bf16<br/>weighted cross-entropy (markings × 3)"]
+        EV["Evaluate on Town02 at clear / light /<br/>medium / heavy snow (IoU per class)"]
+        PRE --> FT --> EV
+    end
+    AUG --> FT
+
+    EV --> M1[("baseline<br/>clear only")]
+    EV --> M2[("snow")]
+    M2 --> M3[("snow_bends<br/>+ corner data")]
+    M3 --> M4[("snow_roadside<br/>+ roadside class · FINAL")]
+```
+
+### 4.5 Alpamayo 2 Edge replay (optional comparison)
+
+```mermaid
+flowchart LR
+    subgraph WIN1["Windows · alpamayo/record.py"]
+        R1["Our car drives a snowy route in CARLA"]
+        R2["6-camera rig, 576×324<br/>+ ego poses, every 0.5 s"]
+        R1 --> R2
+    end
+    subgraph WSL["WSL Ubuntu · alpamayo/run_alpamayo.py"]
+        A1["NVIDIA Alpamayo 2 Edge<br/>vision-language-action model<br/>~5.8 GB GPU, ~4 s per query"]
+        A2["Planned path for the next seconds"]
+        A1 --> A2
+    end
+    subgraph WIN2["Windows · alpamayo/make_video.py"]
+        V1["Comparison video<br/>red = ours · blue = Alpamayo"]
+    end
+    R2 -->|"images + poses"| A1
+    A2 -->|"paths"| V1
+```
+
+*Alpamayo runs only on Linux and needs almost the whole 8 GB GPU, so it cannot run next to CARLA. It plans paths on a
+recorded drive instead of steering live. See `alpamayo/SETUP.md`.*
 
 ---
 
@@ -246,6 +422,29 @@ the GPU was capped at 40 W.
 
 ## 9. How to Run
 
+### Graphical launcher (easiest)
+
+Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project folder).
+
+| Area | What it does |
+|---|---|
+| **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360 |
+| **2 · Scenario** | Car: **ours**, **conventional**, or **both** (one after the other); map; start point (seed); run length; cruise speed. Each map fills in sensible defaults |
+| **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
+| **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |
+| **Side-by-side video** | Conventional left, ours right; made automatically after a "both" run |
+
+**Live window controls** (while the car drives):
+
+| Control | Effect |
+|---|---|
+| **Snow % slider** / `+` `-` | Change the snow level live. The slider follows the automatic schedule until you touch it; then you control the snow |
+| `o` | AI overlay on / off: what the camera sees vs. what the AI understands |
+| `p` | Pause / continue |
+| `q`, `Esc` or closing the window | Stop the run (the video so far is saved) |
+
+### Command line
+
 All commands are run from the `snowdrive` folder with `C:\Pulsemo\snowdrive-env\Scripts\python`
 (written as `python` below).
 
@@ -277,6 +476,9 @@ Useful demo options: `--seed` (start point), `--town`, `--speed`, `--snow-delay`
 snowdrive/
 ├── run_collect.bat          # data collection, one fresh CARLA per town
 ├── run_collect_bends.bat    # extra data from sharp bends and corners only
+├── run_gui.bat              # starts the graphical launcher
+├── gui/
+│   └── launcher.py          # Tkinter launcher: pick map / car / snow, run, results table, side-by-side video
 ├── requirements.txt
 ├── sim/
 │   ├── common.py            # CARLA connection, sync mode, cameras, projection, own-lane labels
@@ -294,7 +496,7 @@ snowdrive/
 ├── control/
 │   └── controllers.py       # pure pursuit + PID
 ├── demo/
-│   ├── run_demo.py          # closed-loop self-driving run + video
+│   ├── run_demo.py          # closed-loop self-driving run + video, live snow slider and keys
 │   └── make_video.py        # side-by-side video
 ├── alpamayo/                # NVIDIA Alpamayo 2 Edge in replay mode (see alpamayo/SETUP.md)
 └── models/                  # trained models (baseline/, snow/, snow_bends/, snow_roadside/)

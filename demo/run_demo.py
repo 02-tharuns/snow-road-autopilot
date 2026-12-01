@@ -88,6 +88,83 @@ def snow_schedule(t, start, end, ramp, delay):
     return start + (end - start) * min(1.0, (t - delay) / max(ramp, 1e-6))
 
 
+WIN = "SnowDrive demo"
+KEYS_HELP = "keys: drag Snow % or +/- = snow   o = AI overlay   p = pause   q = quit"
+
+
+class LiveControls:
+    """Live window with a snow slider and keyboard controls.
+
+    The slider follows the automatic snow schedule until the user moves it (or presses +/-); from then on the
+    user controls the snow level. o = AI overlay on/off, p = pause, q / Esc / closing the window = stop."""
+
+    def __init__(self, show):
+        self.show = show
+        self.manual = False
+        self.overlay = True
+        self.level = 0.0
+        self._last_set = -1
+        if show:
+            cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
+            cv2.createTrackbar("Snow %", WIN, 0, 100, lambda v: None)
+
+    def _open(self):
+        try:
+            return cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) >= 1
+        except cv2.error:
+            return False
+
+    def snow_level(self, scheduled):
+        """Snow level for this frame: the schedule, or the user's slider value once they have touched it."""
+        if self.show and self._open():
+            pos = cv2.getTrackbarPos("Snow %", WIN)
+            if self._last_set >= 0 and pos != self._last_set:
+                self.manual = True
+            if self.manual:
+                self.level = pos / 100.0
+            else:
+                self.level = scheduled
+                self._set(int(round(scheduled * 100)))
+        else:
+            self.level = self.level if self.manual else scheduled
+        return self.level
+
+    def _set(self, pos):
+        pos = int(np.clip(pos, 0, 100))
+        if pos != self._last_set:
+            cv2.setTrackbarPos("Snow %", WIN, pos)
+            self._last_set = pos
+
+    def show_frame(self, canvas):
+        """Show the frame and handle keys. Returns False when the user wants to stop."""
+        if not self.show:
+            return True
+        if not self._open():
+            return False
+        cv2.imshow(WIN, canvas)
+        paused = False
+        while True:
+            k = cv2.waitKey(30 if paused else 1) & 0xFF
+            if k in (ord("q"), 27) or not self._open():
+                return False
+            if k in (ord("+"), ord("=")):
+                self.manual = True
+                self._set(cv2.getTrackbarPos("Snow %", WIN) + 10)
+            elif k in (ord("-"), ord("_")):
+                self.manual = True
+                self._set(cv2.getTrackbarPos("Snow %", WIN) - 10)
+            elif k == ord("o"):
+                self.overlay = not self.overlay
+            elif k == ord("p"):
+                paused = not paused
+                if paused:
+                    shown = canvas.copy()
+                    text(shown, "PAUSED - press p to continue", (420, 370), 1.0, (0, 220, 255), 2)
+                    cv2.imshow(WIN, shown)
+            if not paused:
+                return True
+
+
 def draw_bev(bev, lane, pp_target, mode="ego"):
     cls = lane["bev_cls"]
     if mode == "markings":                     # conventional car ignores the lane area: show it as plain road
@@ -175,6 +252,8 @@ def main():
     video_path = args.video or "demo_" + re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower() + ".mp4"
     rng = random.Random(args.seed)
     print("lane logic: edge memory v2 (left + right road edge)")
+    if not args.no_show:
+        print(KEYS_HELP)
 
     perception = None
     if args.model != "gt":
@@ -221,6 +300,7 @@ def main():
             scorer = StartLaneTracker(world_map, vehicle)
             writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (1280, 720))
 
+            live = LiveControls(show=not args.no_show)
             n, dist, clean_dist, departed_at, off_time, steer_cmd = 0, 0.0, 0.0, None, 0.0, 0.0
             status = "IN LANE"
             t_wall = time.time()
@@ -232,7 +312,7 @@ def main():
                 front_rgb, front_tags = C.to_bgr(f_img), C.to_tags(C.get_frame(q_front_sem, frame))
                 chase_rgb, chase_tags = C.to_bgr(C.get_frame(q_chase, frame)), C.to_tags(C.get_frame(q_chase_sem, frame))
 
-                level = snow_schedule(t, args.snow_start, args.snow_end, args.snow_ramp, args.snow_delay)
+                level = live.snow_level(snow_schedule(t, args.snow_start, args.snow_end, args.snow_ramp, args.snow_delay))
                 front_snowy = snow.apply(front_rgb, front_tags, level)
                 chase_snowy = snow.apply(chase_rgb, chase_tags, level)
 
@@ -274,16 +354,18 @@ def main():
                     status = "COLLISION"
 
                 # ---- render 1280x720
-                top = np.hstack([chase_snowy, overlay_front(front_snowy, cls_map, bev, lane["center"], args.lanes)])
+                ai_view = overlay_front(front_snowy, cls_map, bev, lane["center"], args.lanes) if live.overlay                     else front_snowy
+                top = np.hstack([chase_snowy, ai_view])
                 bev_img = draw_bev(bev, lane, pp.target, args.lanes)
                 bev_img = cv2.resize(bev_img, (int(bev_img.shape[1] * 360 / bev_img.shape[0]), 360))
                 panel = np.full((360, 1280 - bev_img.shape[1], 3), 25, np.uint8)
                 canvas = np.vstack([top, np.hstack([bev_img, panel])])
                 x0 = bev_img.shape[1] + 25
                 text(canvas, label, (x0, 410), 1.0, (0, 220, 255), 2)
-                text(canvas, f"Snow level: {level * 100:3.0f}%", (x0, 455))
-                cv2.rectangle(canvas, (x0 + 260, 440), (x0 + 560, 458), (90, 90, 90), -1)
-                cv2.rectangle(canvas, (x0 + 260, 440), (x0 + 260 + int(300 * level), 458), (255, 255, 255), -1)
+                text(canvas, f"Snow level: {level * 100:3.0f}%" + (" (manual)" if live.manual else ""), (x0, 455))
+                bx = x0 + (370 if live.manual else 260)
+                cv2.rectangle(canvas, (bx, 440), (bx + 300, 458), (90, 90, 90), -1)
+                cv2.rectangle(canvas, (bx, 440), (bx + int(300 * level), 458), (255, 255, 255), -1)
                 text(canvas, f"Speed: {speed * 3.6:4.1f} km/h   Steering: {steer_cmd:+.2f}", (x0, 495))
                 text(canvas, f"Lane found from: {lane['source']}", (x0, 535))
                 if "mem" in lane:
@@ -297,15 +379,20 @@ def main():
                 text(canvas, status, (x0, 700), 1.0,
                      (0, 220, 0) if status == "IN LANE" else (0, 0, 255), 3)
                 text(canvas, "chase camera", (10, 25), 0.6)
-                text(canvas, "car's camera + AI lane markings (yellow) + path (red)" if args.lanes == "markings"
-                     else "car's camera + AI: lane (green), roadside (orange), path (red)", (650, 25), 0.6)
+                if not live.overlay:
+                    text(canvas, "car's camera (what the AI sees)", (650, 25), 0.6)
+                elif args.lanes == "markings":
+                    text(canvas, "car's camera + AI lane markings (yellow) + path (red)", (650, 25), 0.6)
+                else:
+                    text(canvas, "car's camera + AI: lane (green), roadside (orange), path (red)", (650, 25), 0.6)
                 text(canvas, "top-down: markings" if args.lanes == "markings" else "top-down: Bezier lane", (10, 385), 0.6)
                 writer.write(canvas)
-
                 if not args.no_show:
-                    cv2.imshow("SnowDrive demo", canvas)
-                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
-                        break
+                    text(canvas, KEYS_HELP, (x0, 718), 0.42, (150, 150, 150), 1)   # live window only, not in video
+
+                if not live.show_frame(canvas):
+                    print("stopped by user")
+                    break
                 if collisions or (departed_at is not None and off_time > 4.0):
                     for _ in range(FPS * 2):                       # show the failure for 2 more seconds
                         writer.write(canvas)
