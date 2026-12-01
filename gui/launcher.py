@@ -7,6 +7,7 @@ The demo itself opens its own live window, where the snow level can be changed w
 """
 import os
 import queue
+import random
 import re
 import socket
 import subprocess
@@ -159,7 +160,11 @@ class Launcher(tk.Tk):
         self.map_note.grid(row=2, column=1, columnspan=2, sticky="w")
         self.seed = tk.IntVar(value=7)
         ttk.Label(box, text="Start point (seed)").grid(row=3, column=0, sticky="w")
-        ttk.Spinbox(box, from_=0, to=999, textvariable=self.seed, width=8).grid(row=3, column=1, sticky="w", pady=2)
+        srow = ttk.Frame(box)
+        srow.grid(row=3, column=1, columnspan=2, sticky="w", pady=2)
+        ttk.Spinbox(srow, from_=0, to=999, textvariable=self.seed, width=8).pack(side="left")
+        ttk.Button(srow, text="🎲 Random", command=lambda: self.seed.set(random.randint(0, 999))) \
+            .pack(side="left", padx=(6, 0))
         self.duration = tk.DoubleVar()
         ttk.Label(box, text="Run length (s)").grid(row=4, column=0, sticky="w")
         ttk.Spinbox(box, from_=10, to=300, increment=5, textvariable=self.duration, width=8) \
