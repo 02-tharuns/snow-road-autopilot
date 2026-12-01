@@ -365,9 +365,26 @@ This is how classic lane-keeping systems work, and the baseline lane detectors i
 - **Speed:** PID to 35 km/h in clear weather, lower as snow increases (≈ 20 km/h at heavy snow), and when the lane is
   lost. **Before bends** it slows down so the sideways acceleration stays below 1 m/s² (≈ 12 km/h in a tight town corner).
 - **Synchronous mode:** the simulation waits for the AI on every step, so model speed never affects driving quality.
-- **Scoring (not used for driving):** the car's distance from the centre of the lane it **started** in, followed along
-  CARLA's map. Entering any other lane, including the oncoming one, counts as leaving the lane. The run stops if the car
-  stays outside its lane for 4 s or collides.
+- **Scoring (not used for driving):** the car's distance from the centre of its **route lane**: the lane it started in,
+  followed along CARLA's map, and at each junction the lane the navigation chose. Entering any other lane, including the
+  oncoming one, counts as leaving the lane. The run stops if the car stays outside its lane for 4 s, collides, or
+  reaches the end of the route.
+
+### 5.6b Junctions: navigation route (`sim/route.py`)
+A camera cannot decide which way to go at a junction, and lane edges and markings disappear inside one. Like a real
+car following its GPS, the car gets a **navigation route** from CARLA's road map:
+
+- At the start, the route is planned along the road (1 m steps). At each junction one way is chosen by `--route`:
+  `straight` (default, otherwise random), `random`, `left`, `right`, a list such as `left,straight,right`
+  (one per junction), or `none` (camera only, the old behaviour).
+- **On normal roads the car steers by camera + AI** exactly as before; its lane path is only cut short at the next
+  junction, so a junction ahead no longer causes a false "sharp bend" and braking.
+- **From 10 m before a junction until 4 m after it, the car follows the route** (same pure-pursuit controller,
+  ≤ 15 km/h). HUD: "Lane found from: navigation route: left (junction)" and "GPS: next junction left in 23 m".
+- **After the junction** the lane logic starts fresh on the new road (lane memory is relearned there).
+
+Offline check on a test map with a 4-way junction: straight, left and right are each driven correctly, ≤ 0.5 m from the
+route lane.
 
 ### 5.7 Demo (`demo/run_demo.py`, `demo/make_video.py`)
 Each run records a 1280×720 video: chase camera, the car's camera with what the AI detected and the planned path,
@@ -429,7 +446,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 | Area | What it does |
 |---|---|
 | **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360 |
-| **2 · Scenario** | Car: **ours**, **conventional**, or **both** (one after the other); map; start point (seed); run length; cruise speed. Each map fills in sensible defaults |
+| **2 · Scenario** | Car: **ours**, **conventional**, or **both** (one after the other); map; start point (seed, 🎲 random); run length; cruise speed; **what to do at junctions** (straight / random / left / right / camera only). Each map fills in sensible defaults |
 | **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
 | **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |
 | **Side-by-side video** | Conventional left, ours right; made automatically after a "both" run |
@@ -465,7 +482,8 @@ All commands are run from the `snowdrive` folder with `C:\Pulsemo\snowdrive-env\
 | Our car, Town02 | `python -m demo.run_demo --model models\snow_roadside --lanes ego --town Town02 --clear-dist 80 --duration 35 --snow-delay 3 --snow-ramp 12 --label "Ours Town02 unseen"` | ~1 min |
 | Side-by-side video | `python -m demo.make_video demo_conventional_town04_seed7.mp4 demo_ours_town04_seed7.mp4 --out snowdrive_demo_town04.mp4` | seconds |
 
-Useful demo options: `--seed` (start point), `--town`, `--speed`, `--snow-delay`, `--snow-ramp`, `--duration`; tuning:
+Useful demo options: `--seed` (start point), `--town`, `--speed`, `--snow-delay`, `--snow-ramp`, `--duration`,
+`--route` (junctions: `straight`, `random`, `left`, `right`, `left,straight,...`, `none`), `--junction-speed` (15 km/h); tuning:
 `--steer-smooth` (0.5), `--lane-smooth` (0.35), `--a-lat` (1.0 m/s², bend speed), `--keep-right` (0.7 m, lane-memory trigger).
 
 ---
@@ -484,7 +502,8 @@ snowdrive/
 │   ├── common.py            # CARLA connection, sync mode, cameras, projection, own-lane labels
 │   ├── snow.py              # snow-covered road effect
 │   ├── preview_snow.py      # live preview with snow slider
-│   └── collect_data.py      # autopilot data collection
+│   ├── collect_data.py      # autopilot data collection
+│   └── route.py             # navigation route through junctions (like GPS) + route-lane scoring
 ├── perception/
 │   ├── dataset.py           # dataset with snow added on the fly
 │   ├── train.py             # SegFormer-B0 fine-tuning + per-snow-level evaluation
@@ -512,7 +531,8 @@ snowdrive/
 - **Snow effect depends on simulator labels**, which a real car would not have. The AI model itself only sees the snowy image.
 - **Conventional baseline** deliberately steers by lane markings only, which is how classic lane keeping works. With our own
   lane-area output, even the clear-trained model would cope better.
-- **Roads without junctions:** the demo routes avoid intersections; turning at junctions is out of scope.
+- **Junctions use the map, not the camera:** through junctions the car follows a navigation route from CARLA's road
+  map (like GPS + HD map in a real car). There is no traffic, so no give-way or traffic-light logic.
 - **Lane memory needs a confident start:** the car must first see its lane and the road edges agree on a straight piece
   of road. It assumes right-hand traffic and that the car never changes lanes on purpose.
 - **Flat-road assumption** in the bird's-eye view.

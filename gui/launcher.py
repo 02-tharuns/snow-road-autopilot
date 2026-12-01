@@ -59,7 +59,17 @@ def carla_running(host="localhost", port=2000):
         return False
 
 
-def demo_command(car, town, seed, duration, clear_dist, snow_end, snow_delay, snow_ramp, live, speed):
+ROUTES = {
+    "Straight where possible": "straight",
+    "Random turns (GPS picks)": "random",
+    "Turn left where possible": "left",
+    "Turn right where possible": "right",
+    "Camera only (no GPS)": "none",
+}
+
+
+def demo_command(car, town, seed, duration, clear_dist, snow_end, snow_delay, snow_ramp, live, speed,
+                 route="straight"):
     """Command line for one demo run (same as typing it in cmd)."""
     label = f"{car['name']} {town} seed{seed}"
     cmd = [python_exe(), "-m", "demo.run_demo",
@@ -67,7 +77,7 @@ def demo_command(car, town, seed, duration, clear_dist, snow_end, snow_delay, sn
            "--town", town, "--seed", str(seed),
            "--clear-dist", f"{clear_dist:g}", "--duration", f"{duration:g}",
            "--snow-end", f"{snow_end:.2f}", "--snow-delay", f"{snow_delay:g}", "--snow-ramp", f"{snow_ramp:g}",
-           "--speed", f"{speed:g}", "--label", label]
+           "--speed", f"{speed:g}", "--route", route, "--label", label]
     if not live:
         cmd.append("--no-show")
     return cmd, label
@@ -173,6 +183,9 @@ class Launcher(tk.Tk):
         ttk.Label(box, text="Cruise speed (km/h)").grid(row=5, column=0, sticky="w")
         ttk.Spinbox(box, from_=15, to=60, increment=5, textvariable=self.speed, width=8) \
             .grid(row=5, column=1, sticky="w", pady=2)
+        self.route = tk.StringVar(value=list(ROUTES)[0])
+        ttk.Label(box, text="At junctions").grid(row=6, column=0, sticky="w")
+        ttk.Combobox(box, textvariable=self.route, values=list(ROUTES), state="readonly", width=26)             .grid(row=6, column=1, columnspan=2, sticky="w", pady=2)
         self.clear_dist = tk.DoubleVar()
 
         # --- snow
@@ -298,7 +311,7 @@ class Launcher(tk.Tk):
             cmd, label = demo_command(car, self.town.get(), int(self.seed.get()), float(self.duration.get()),
                                       float(self.clear_dist.get()), self.snow_end.get() / 100.0,
                                       float(self.snow_delay.get()), float(self.snow_ramp.get()),
-                                      self.live.get(), float(self.speed.get()))
+                                      self.live.get(), float(self.speed.get()), ROUTES[self.route.get()])
             self.jobs.append((car, cmd, label))
         self.combine_after = self.car.get() == BOTH
         self._next_job()
