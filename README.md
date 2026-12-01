@@ -1,0 +1,335 @@
+# SnowDrive: Self-Driving on Snow-Covered Roads (Simulation)
+
+> A car that drives itself on a snow-covered road in the CARLA simulator, using a fine-tuned AI vision model and the
+> lane-estimation method from the paper *SnowyLane: Robust Lane Detection on Snow-covered Rural Roads Using
+> Infrastructural Elements* (Gamerdinger et al., 2025).
+
+---
+
+## 1. Results at a Glance
+
+Two cars drive the **same road** (same start point and weather) while the road goes from clear to **fully
+snow-covered** (100 %). "Without leaving the lane" is scored strictly: the car must stay in the lane it **started** in,
+measured from CARLA's map (not used for driving).
+
+| Route | Conventional lane keeping | **Ours: snow-trained AI + Bézier lanes + lane memory** |
+|---|---|---|
+| Town04 highway, start A (75 s) | 217 m, then **left the lane** at 37 s | **476 m, never left the lane** |
+| Town04 highway, start B (75 s) | 306 m, then **left the lane** at 58 s | **479 m, never left the lane** |
+| Town02 town roads incl. a 90° corner (35 s), **a town never seen in training** | 145 m, then **left the lane** at 33 s | **203 m, never left the lane** |
+
+| | Conventional lane keeping | Ours |
+|---|---|---|
+| How it finds the lane | Follows painted lane markings | AI finds its own lane, the road and the roadside objects (guardrails, kerbs, poles, trees); Bézier curves (SnowyLane method); remembers its distance to the road edges |
+| Heavy snow | Markings vanish → lane lost → drifts out of the lane | Stays in its lane, also through the 90° corner |
+
+**Demo videos:** `snowdrive_demo_town04.mp4` and `snowdrive_demo_town02.mp4` (conventional left, ours right).
+
+**Fine-tuning effect** (IoU on Town02, a town never used for training, **heavy snow**):
+
+| Detecting... | Clear-trained model | Snow-trained model | Final model (snow + corners + roadside) |
+|---|---|---|---|
+| Lane markings | 14.5 % | 57.4 % | **60.8 %** (≈ 4×) |
+| The car's own lane | 87.3 % | 87.0 % | **87.3 %** |
+| Road | 73.4 % | 75.9 % | **76.3 %** |
+| Roadside objects (new class) | — | — | **86.7 %** |
+
+---
+
+## 2. The Problem
+
+Self-driving cars stay in their lane by finding the painted lane markings. When a road is covered in snow, the markings
+disappear: a normal lane detector loses the lane and the car drifts off the road.
+
+The SnowyLane paper shows two ways to fix this:
+
+1. **Train the AI on snow.** Models that have only seen clear roads fail in snow; adding snowy data makes them robust.
+2. **Use the road's structure instead of its paint.** Find something still visible beside the road, fit smooth
+   **Bézier curves** through it, and shift those curves inward by a known lane width to recover the lane.
+
+This project implements both ideas in a closed-loop simulation and compares them against a conventional
+lane-marking-based car.
+
+## 3. Where the AI Is
+
+| Part | What it does | AI? |
+|---|---|---|
+| **Vision model** | Marks every pixel of the camera image as background, road, the car's own lane, lane marking, or **roadside object** (guardrail, kerb, pole, sign, tree...) | **Yes.** SegFormer-B0 (transformer), **fine-tuned** from Cityscapes weights on our own snow data |
+| **Training data** | 12,239 road images + 2,500 extra corner images | **Generated and labelled automatically** by the simulator (no manual labelling) |
+| Lane estimation | Turns the model's output into a lane-centre line; checks the AI against the road edges and remembers where the lane is | Algorithm (paper's Bézier fit + inward shift + lane memory) |
+| Driving control | Turns the lane centre into steering and speed | Algorithm (pure pursuit + PID) |
+
+**AI automation:** the whole driving task (seeing, deciding and steering) runs with no human, and the normally manual job of
+labelling training data is automated too.
+
+---
+
+## 4. Architecture
+
+```mermaid
+flowchart TD
+    subgraph SIM["CARLA 0.9.15 simulator"]
+        RGB["Front RGB camera"]
+        SEM["Semantic camera<br/>(knows which pixels are road / lane lines)"]
+        CHASE["Chase camera (for the video)"]
+        CAR["Vehicle"]
+    end
+
+    RGB --> SNOW
+    SEM --> SNOW
+    SNOW["Snow generator<br/>covers road + sidewalks,<br/>hides lane markings"]
+
+    SNOW -->|"snowy image (what the car sees)"| SEG
+
+    subgraph AI["Perception (AI)"]
+        SEG["Fine-tuned SegFormer-B0<br/>→ road · own lane · lane markings · roadside objects"]
+    end
+
+    SEG --> BEV["Bird's-eye view<br/>(top-down road map, metres)"]
+    BEV --> BEZ["Bézier lane estimation (SnowyLane method)<br/>own-lane boundaries → fit curves → shift inward<br/>check against road edges (from roadside objects)<br/>lane memory: hold the learned distance to the edges"]
+    BEZ --> CTRL["Controller<br/>pure pursuit (steering)<br/>PID (speed, slower in snow and curves)"]
+    CTRL -->|"steer / throttle / brake"| CAR
+
+    SEM -.->|"automatic labels"| DATA[("Training dataset<br/>12,239 + 2,500 corner frames")]
+    RGB -.->|"clean images"| DATA
+    DATA -.->|"snow added on the fly · fine-tuning"| SEG
+```
+
+*Solid arrows run every simulation step (20 per simulated second). Dotted arrows are the training pipeline, run once
+before the demo. The conventional car uses the same pipeline, but its lane estimation only follows lane markings.*
+
+---
+
+## 5. How It Works
+
+### 5.1 Snow generator (`sim/snow.py`)
+CARLA has rain and fog but **no snow on the road**, so snow is painted onto the camera image using CARLA's semantic
+camera, which says exactly which pixels are road, lane marking, sidewalk or terrain:
+
+- **Road:** blended to white with slight texture. The original brightness is kept as shading, so shadows stay
+  attached to the world while driving.
+- **Lane markings:** fade out slightly faster than the road and are invisible at heavy snow.
+- **Sidewalks / terrain:** brighter snowbanks, so the road edge stays visible (the cue our method uses).
+- **Levels:** clear 0 · light 0.35 · medium 0.65 · heavy 1.0. About 35 ms per frame.
+
+### 5.2 Automatic training data (`sim/collect_data.py`, `run_collect.bat`)
+- A car drives on autopilot through **six towns** (Town01, 02, 03, 04, 05, 10HD) with random weather. CARLA is
+  restarted for every town because map switching can crash CARLA 0.9.15.
+- Every 0.25 s it saves the **clean image**, CARLA's **semantic tags**, and a **training label**: background /
+  road / **own lane** (projected from CARLA's map) / lane marking. Frames at junctions, or where the car is stopped, are skipped.
+- Snow is **not** baked into the images: it is added during training at random levels, so every image can be seen in
+  every amount of snow.
+- **Total: 12,239 frames (~750 MB).** Town02 (2,000 frames) is held out for testing.
+- **Extra corner data** (`run_collect_bends.bat`, `--bends`): 2,500 frames taken only in sharp bends and single-path
+  corners (Town01, 03, 04, 05, 10HD), because the first model was weakest exactly there.
+
+### 5.3 Fine-tuning the vision model (`perception/train.py`)
+- **Model:** SegFormer-B0 (~4M parameters), pre-trained on Cityscapes (real street scenes); the final layer is replaced
+  for our 4 classes (**transfer learning**).
+- **Models** (6 epochs ≈ 12 minutes each on an RTX 5060 Laptop GPU):
+  - `models/baseline`: clear roads only (used by the conventional car);
+  - `models/snow`: random snow levels (with extra heavy-snow samples);
+  - `models/snow_bends`: `snow` trained 3 more epochs with the corner data added (repeated 3×);
+  - `models/snow_roadside` (**final model**, used by our car): `snow_bends` plus a 5th class, **roadside objects**
+    (guardrails, fences, walls, poles, signs, kerbs/sidewalks, terrain, vegetation), 3 epochs, ~25 min. The labels
+    come from CARLA's semantic tags, so no new data collection was needed. The trained output for the old 4 classes
+    is kept; only the new class starts from scratch.
+- **Training details:** AdamW, learning rate 2e-4 with warm-up and cosine decay, batch 8, bfloat16 mixed precision,
+  class weights favouring thin lane markings, random flips, brightness and blur.
+
+**Held-out results (Town02, IoU per class):**
+
+| Snow | Clear-trained: road | own lane | markings | Snow-trained: road | own lane | markings |
+|---|---|---|---|---|---|---|
+| clear | 75.9 % | 87.1 % | 82.6 % | 74.0 % | 86.1 % | 78.9 % |
+| light | 75.0 % | 87.1 % | 79.7 % | 75.1 % | 86.9 % | 78.6 % |
+| medium | 75.4 % | 87.6 % | 60.2 % | 76.4 % | 87.3 % | 71.5 % |
+| heavy | 73.4 % | 87.3 % | **14.5 %** | 75.9 % | 87.0 % | **57.4 %** |
+
+Final model `snow_roadside`, heavy snow: road 76.3 % · own lane 87.3 % · markings 60.8 % · **roadside 86.7 %**.
+
+**Findings:**
+- Lane-marking detection **collapses in snow** for the clear-trained model (83 % → 15 %), as the paper describes.
+  Snow training brings heavy-snow marking detection to 57 %: the model learns to infer where hidden lines are.
+- Both models find **their own lane** at ~87 % even in heavy snow: they learn the lane from the **road's shape**
+  (kerbs, snowbanks), not only from the paint. This is why our car steers by the lane and road structure rather than by markings.
+
+### 5.4 Bird's-eye view (`lanes/birdseye.py`)
+The camera's position and angle are known exactly, so the model's output is warped into a top-down map of the road in
+metres (inverse perspective mapping, flat-road assumption; 3–30 m ahead, ±15 m sideways, 10 cm per pixel).
+
+### 5.5 Bézier lane estimation (`lanes/bezier.py`, `lanes/estimator.py`)
+Following the SnowyLane paper (eq. 1–9), adapted to the simulator's roads:
+
+1. **Lane marching:** the AI's own-lane area is followed step by step from the car: measure the lane *across* the
+   current direction, move 1 m along its middle, turn with it, repeat. This works on straight roads and in 90° corners.
+2. **Fit cubic Bézier curves** through the left and right lane boundaries (least squares, chord-length parameterisation)
+   and **shift them inward** by half the lane width → lane centre (used where the curve fits the measured middle).
+3. **Road edges, the paper's "infrastructure" idea:** the whole road is followed the same way. Its edges are where
+   road meets **roadside objects** (guardrails, kerbs, poles, trees), which stay visible in snow. On a two-way road the
+   right-hand lane is a quarter of the road width in from the right edge.
+4. **Lane memory** (why our car does not drift into the oncoming lane):
+   - The AI's "own lane" is, by how it was trained, *the lane the camera is in*. If the car drifts, the green lane
+     drifts with it, so the AI alone cannot notice the car is in the wrong lane.
+   - While the AI's lane and the road edges agree on a straight road, the car **remembers its distance to the left and
+     right road edge** (Town02: ≈ 2 m to the right edge, ≈ 6–7 m to the left edge, which includes the sidewalk).
+   - The AI's lane is **not trusted** when it covers the whole road, lies in the left half of the road, jumps left, or
+     is more than 0.7 m left of the remembered position. The car then **holds the remembered distance to whichever
+     edge it can see**: in a right turn usually only the left one (HUD: "road edge memory (L)").
+5. **Smoothing** over time; the last good centre is held for up to 1.5 s if everything is lost.
+
+Offline checks on synthetic roads: straight and curved lanes recovered within 3–20 cm; a car drifting 0.8–2 m into the
+oncoming lane (with the AI's lane following it and the right edge out of view) is put back on the correct lane within 5 cm.
+
+**Conventional mode** (`--lanes markings`): uses only the nearest painted marking on each side, shifted inward by half a lane width.
+This is how classic lane-keeping systems work, and the baseline lane detectors in the paper detect markings the same way.
+
+### 5.6 Driving control (`control/controllers.py`)
+- **Steering:** pure pursuit towards a point on the lane centre 6–14 m ahead (further at higher speed), lightly smoothed.
+- **Speed:** PID to 35 km/h in clear weather, lower as snow increases (≈ 20 km/h at heavy snow), and when the lane is
+  lost. **Before bends** it slows down so the sideways acceleration stays below 1 m/s² (≈ 12 km/h in a tight town corner).
+- **Synchronous mode:** the simulation waits for the AI on every step, so model speed never affects driving quality.
+- **Scoring (not used for driving):** the car's distance from the centre of the lane it **started** in, followed along
+  CARLA's map. Entering any other lane, including the oncoming one, counts as leaving the lane. The run stops if the car
+  stays outside its lane for 4 s or collides.
+
+### 5.7 Demo (`demo/run_demo.py`, `demo/make_video.py`)
+Each run records a 1280×720 video: chase camera, the car's camera with what the AI detected and the planned path,
+top-down lane view, and live stats (snow level, speed, steering, lane source, distance without leaving the lane,
+offset from the true centre, IN LANE / LEFT THE LANE). Two runs are combined side by side.
+
+---
+
+## 6. Technology Stack
+
+| Area | Technology |
+|---|---|
+| Simulator | **CARLA 0.9.15** (Windows package, Unreal Engine 4.26) |
+| Language | **Python 3.10** (managed with `uv`) |
+| Deep learning | **PyTorch 2.11** (CUDA 12.8 build, required by the RTX 5060) |
+| Vision model | **SegFormer-B0** via Hugging Face **transformers 5.x** (`nvidia/segformer-b0-finetuned-cityscapes-512-1024`) |
+| Image processing | **OpenCV**, **NumPy** |
+| Curve fitting | **NumPy** (least-squares Bézier) |
+| OS | **Windows 11** (no WSL needed) |
+
+## 7. Hardware
+
+| Laptop | GPU | Used for |
+|---|---|---|
+| A | RTX 5060 Laptop, 8 GB | Everything: CARLA, data collection, training, demo runs |
+| B | RTX 4050 Laptop, 6 GB | Code development |
+
+Typical load on laptop A: CARLA at 640×360 ≈ 2.4 GB GPU memory. Run on mains power in performance mode; on battery
+the GPU was capped at 40 W.
+
+---
+
+## 8. Setup
+
+1. Download **`CARLA_0.9.15.zip`** (the Windows **package**, not "Source code") from the links in the release
+   description at <https://github.com/carla-simulator/carla/releases/tag/0.9.15>. Extract it to e.g. `C:\Pulsemo\WindowsNoEditor`.
+2. If CARLA reports **"DirectX Runtime required"**, install Microsoft's DirectX End-User Runtime
+   (<https://www.microsoft.com/en-us/download/details.aspx?id=35>).
+3. Set `CarlaUE4.exe` and `CarlaUE4\Binaries\Win64\CarlaUE4-Win64-Shipping.exe` to **High performance (NVIDIA)** in
+   Windows Settings → Display → Graphics.
+4. Python environment (CARLA 0.9.15 has no package for Python 3.12):
+   ```
+   uv python install 3.10
+   uv venv --python 3.10 C:\Pulsemo\snowdrive-env
+   uv pip install --python C:\Pulsemo\snowdrive-env\Scripts\python.exe carla==0.9.15 pygame numpy opencv-python scipy transformers
+   uv pip install --python C:\Pulsemo\snowdrive-env\Scripts\python.exe torch torchvision --index-url https://download.pytorch.org/whl/cu128
+   ```
+5. Start CARLA **without** `-quality-level=Low` (low-quality mode crashed CARLA in several towns):
+   ```
+   C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe -ResX=640 -ResY=360
+   ```
+
+## 9. How to Run
+
+All commands are run from the `snowdrive` folder with `C:\Pulsemo\snowdrive-env\Scripts\python`
+(written as `python` below).
+
+| Step | Command | Time |
+|---|---|---|
+| Preview the snow effect | `python -m sim.preview_snow --town Town04` | — |
+| Collect training data (starts/stops CARLA itself) | `run_collect.bat` (or `run_collect.bat Town03 Town02` for some towns) | ~35 min |
+| Train the clear-trained model | `python -m perception.train --snow none --out models\baseline` | ~12 min |
+| Train the snow-trained model | `python -m perception.train --snow random --out models\snow` | ~12 min |
+| Collect extra corner data | `run_collect_bends.bat` | ~25 min |
+| Add corner data | `python -m perception.train --snow random --init models\snow --data C:\Pulsemo\data\raw,C:\Pulsemo\data\bends --extra-repeat 3 --epochs 3 --lr 6e-5 --out models\snow_bends` | ~25 min |
+| Add the roadside class (final model) | `python -m perception.train --classes 5 --snow random --init models\snow_bends --data C:\Pulsemo\data\raw,C:\Pulsemo\data\bends --extra-repeat 3 --epochs 3 --lr 1e-4 --out models\snow_roadside` | ~25 min |
+| Evaluate a model per snow level | `python -m perception.train --eval-only --out models\snow_roadside` | ~2 min |
+| Test driving with perfect labels | `python -m demo.run_demo --model gt --label "Ground truth test"` | ~1 min |
+| Conventional car, Town04 | `python -m demo.run_demo --model models\baseline --lanes markings --seed 7 --label "Conventional Town04 seed7"` | ~1 min |
+| Our car, Town04 | `python -m demo.run_demo --model models\snow_roadside --lanes ego --seed 7 --label "Ours Town04 seed7"` | ~1.5 min |
+| Conventional car, Town02 | `python -m demo.run_demo --model models\baseline --lanes markings --town Town02 --clear-dist 80 --duration 35 --snow-delay 3 --snow-ramp 12 --label "Conventional Town02"` | ~1 min |
+| Our car, Town02 | `python -m demo.run_demo --model models\snow_roadside --lanes ego --town Town02 --clear-dist 80 --duration 35 --snow-delay 3 --snow-ramp 12 --label "Ours Town02 unseen"` | ~1 min |
+| Side-by-side video | `python -m demo.make_video demo_conventional_town04_seed7.mp4 demo_ours_town04_seed7.mp4 --out snowdrive_demo_town04.mp4` | seconds |
+
+Useful demo options: `--seed` (start point), `--town`, `--speed`, `--snow-delay`, `--snow-ramp`, `--duration`; tuning:
+`--steer-smooth` (0.5), `--lane-smooth` (0.35), `--a-lat` (1.0 m/s², bend speed), `--keep-right` (0.7 m, lane-memory trigger).
+
+---
+
+## 10. Repository Structure
+
+```
+snowdrive/
+├── run_collect.bat          # data collection, one fresh CARLA per town
+├── run_collect_bends.bat    # extra data from sharp bends and corners only
+├── requirements.txt
+├── sim/
+│   ├── common.py            # CARLA connection, sync mode, cameras, projection, own-lane labels
+│   ├── snow.py              # snow-covered road effect
+│   ├── preview_snow.py      # live preview with snow slider
+│   └── collect_data.py      # autopilot data collection
+├── perception/
+│   ├── dataset.py           # dataset with snow added on the fly
+│   ├── train.py             # SegFormer-B0 fine-tuning + per-snow-level evaluation
+│   └── infer.py             # model wrapper for the driving loop
+├── lanes/
+│   ├── birdseye.py          # top-down view
+│   ├── bezier.py            # Bézier fit / shift (paper eq. 1–9)
+│   └── estimator.py         # lane centre: own lane + road edges + lane memory, or markings only
+├── control/
+│   └── controllers.py       # pure pursuit + PID
+├── demo/
+│   ├── run_demo.py          # closed-loop self-driving run + video
+│   └── make_video.py        # side-by-side video
+├── alpamayo/                # NVIDIA Alpamayo 2 Edge in replay mode (see alpamayo/SETUP.md)
+└── models/                  # trained models (baseline/, snow/, snow_bends/, snow_roadside/)
+```
+
+---
+
+## 11. Limitations
+
+- **Synthetic snow:** snow is painted onto camera images using the simulator's labels; it is not physically simulated
+  (no falling snow, no slippery roads). Real snow looks more varied.
+- **Simulation only:** trained and tested in CARLA; not validated on real roads.
+- **Snow effect depends on simulator labels**, which a real car would not have. The AI model itself only sees the snowy image.
+- **Conventional baseline** deliberately steers by lane markings only, which is how classic lane keeping works. With our own
+  lane-area output, even the clear-trained model would cope better.
+- **Roads without junctions:** the demo routes avoid intersections; turning at junctions is out of scope.
+- **Lane memory needs a confident start:** the car must first see its lane and the road edges agree on a straight piece
+  of road. It assumes right-hand traffic and that the car never changes lanes on purpose.
+- **Flat-road assumption** in the bird's-eye view.
+
+## 12. Future Work
+
+- **Real-world check** on winter driving footage from the CADC dataset (Waterloo, Canada).
+- **NVIDIA Alpamayo 2 Edge** live in the loop. It currently runs in **replay mode** (`alpamayo/`): a snowy drive is
+  recorded in CARLA, Alpamayo plans paths on the recording in WSL, and a video compares its paths with ours.
+- **Lane count from the road width**, shown as "lane 2 of 2" in the HUD, and lane changes on purpose.
+- **Behaviour cloning:** an end-to-end AI driver trained to steer directly from camera images.
+- **Model optimisation:** ONNX / TensorRT export.
+- **More realistic weather:** falling snow, fog, night, and CARLA 1.0 (Unreal Engine 5) on a stronger GPU.
+
+## 13. References
+
+1. J. Gamerdinger et al., *SnowyLane: Robust Lane Detection on Snow-covered Rural Roads Using Infrastructural Elements*,
+   arXiv:2511.05108, 2025. <https://arxiv.org/abs/2511.05108>
+2. A. Dosovitskiy et al., *CARLA: An Open Urban Driving Simulator*, CoRL 2017. <https://carla.org>
+3. E. Xie et al., *SegFormer: Simple and Efficient Design for Semantic Segmentation with Transformers*, NeurIPS 2021.
+4. R. C. Coulter, *Implementation of the Pure Pursuit Path Tracking Algorithm*, CMU-RI-TR-92-01, 1992.
+5. M. Pitropov et al., *Canadian Adverse Driving Conditions Dataset*, IJRR 2021.

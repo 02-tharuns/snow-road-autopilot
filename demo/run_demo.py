@@ -1,0 +1,326 @@
+"""Closed-loop demo: the car drives itself while the road gets covered in snow.
+
+Run from the snowdrive folder, with CARLA running:
+    python -m demo.run_demo --model gt                --label "Ground truth (test)"
+    python -m demo.run_demo --model models\\baseline  --label "Baseline (clear-trained)"
+    python -m demo.run_demo --model models\\snow      --label "Ours (snow-trained + Bezier)"
+
+--model gt uses the perfect simulator labels instead of the AI: use it to test steering before
+the models are trained. Runs with the same --seed use the same start point, weather and snow schedule.
+Each run writes a video (default demo_<label>.mp4). Keys: q / Esc = stop early.
+"""
+import argparse
+import math
+import os
+import random
+import re
+import time
+
+import carla
+import cv2
+import numpy as np
+
+from control.controllers import PurePursuit, SpeedPID, curve_speed
+from lanes.birdseye import BirdsEye
+from lanes.estimator import LaneEstimator
+from sim import common as C
+from sim.snow import SnowRenderer
+
+FPS = 20
+BEV_COLORS = np.array([[40, 40, 40], [128, 64, 128], [0, 200, 0], [0, 255, 255], [0, 140, 255]], np.uint8)
+
+
+# ------------------------------------------------------------------ helpers
+def pick_spawn(world_map, spawn_points, rng, clear_dist=250.0):
+    """A spawn point with a long stretch of road ahead and no junctions."""
+    good = []
+    for sp in spawn_points:
+        wp = world_map.get_waypoint(sp.location, project_to_road=True, lane_type=carla.LaneType.Driving)
+        d, ok = 0.0, True
+        while d < clear_dist:
+            if wp is None or wp.is_junction:
+                ok = False
+                break
+            nxt = wp.next(5.0)
+            if not nxt:
+                ok = False
+                break
+            wp = nxt[0]
+            d += 5.0
+        if ok:
+            good.append(sp)
+    print(f"{len(good)} spawn points with {clear_dist:.0f} m of road and no junction ahead")
+    return rng.choice(good) if good else rng.choice(spawn_points)
+
+
+class StartLaneTracker:
+    """Scoring only (never used for driving): follows the lane the car STARTED in along the map, so moving into
+    any other lane - a neighbouring lane or the oncoming lane - shows up as a large offset."""
+
+    def __init__(self, world_map, vehicle):
+        self.wp = world_map.get_waypoint(vehicle.get_location(), project_to_road=True,
+                                         lane_type=carla.LaneType.Driving)
+
+    @staticmethod
+    def _dist(wp, loc):
+        return wp.transform.location.distance(loc)
+
+    def update(self, vehicle):
+        """Returns (offset from the starting lane's centre in m, + = right, lane width)."""
+        loc = vehicle.get_location()
+        for _ in range(60):                                   # advance along the lane up to the car
+            nxt = self.wp.next(0.5)
+            if not nxt:
+                break
+            best = min(nxt, key=lambda w: self._dist(w, loc))   # at a split, follow the branch the car took
+            if self._dist(best, loc) < self._dist(self.wp, loc):
+                self.wp = best
+            else:
+                break
+        d = loc - self.wp.transform.location
+        rv = self.wp.transform.get_right_vector()
+        return d.x * rv.x + d.y * rv.y, self.wp.lane_width
+
+
+def snow_schedule(t, start, end, ramp, delay):
+    if t < delay:
+        return start
+    return start + (end - start) * min(1.0, (t - delay) / max(ramp, 1e-6))
+
+
+def draw_bev(bev, lane, pp_target, mode="ego"):
+    cls = lane["bev_cls"]
+    if mode == "markings":                     # conventional car ignores the lane area: show it as plain road
+        cls = np.where(cls == 2, 1, cls)
+    img = BEV_COLORS[cls]
+    img = cv2.resize(img, (img.shape[1] * 3, img.shape[0] * 3), interpolation=cv2.INTER_NEAREST)
+
+    def poly(pts, color, th=2):
+        if pts is None or len(pts) < 2:
+            return
+        px = (bev.to_pixels(pts) * 3).astype(np.int32)
+        cv2.polylines(img, [px], False, color, th, cv2.LINE_AA)
+
+    poly(lane["left"], (255, 150, 0))
+    poly(lane["right"], (255, 150, 0))
+    poly(lane["center"], (0, 0, 255), 3)
+    if pp_target is not None:
+        c, r = (bev.to_pixels([pp_target])[0] * 3).astype(int)
+        cv2.circle(img, (c, r), 7, (0, 255, 255), -1)
+    h, w = img.shape[:2]                                    # car marker at the bottom centre
+    cv2.rectangle(img, (w // 2 - 9, h - 18), (w // 2 + 9, h), (255, 255, 255), -1)
+    return img
+
+
+def overlay_front(front, cls_map, bev, center, mode="ego"):
+    """Show only what the car actually steers by: ego lane + markings (ours) or markings only (conventional)."""
+    over = front.copy()
+    color = np.zeros_like(front)
+    if mode == "markings":
+        m = cv2.dilate((cls_map == 3).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        color[m] = (0, 255, 255)
+        over[m] = cv2.addWeighted(front, 0.2, color, 0.8, 0)[m]
+    else:
+        color[cls_map == 2] = (0, 200, 0)
+        color[cls_map == 3] = (0, 255, 255)
+        color[cls_map == 4] = (0, 140, 255)                    # roadside objects (orange)
+        m = (cls_map == 2) | (cls_map == 3) | (cls_map == 4)
+        over[m] = cv2.addWeighted(front, 0.55, color, 0.45, 0)[m]
+    if center is not None and len(center) > 1:
+        u, v, ok = bev.ground_to_image(center[:, 0], center[:, 1])
+        pts = np.stack([u[ok], v[ok]], 1).astype(np.int32)
+        cv2.polylines(over, [pts], False, (0, 0, 255), 3, cv2.LINE_AA)
+    return over
+
+
+def text(img, s, org, scale=0.7, color=(255, 255, 255), th=2):
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), th + 3, cv2.LINE_AA)
+    cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, th, cv2.LINE_AA)
+
+
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, help="model folder, or 'gt' for simulator labels")
+    ap.add_argument("--label", default=None, help="name shown in the video")
+    ap.add_argument("--lanes", choices=["ego", "markings"], default="ego",
+                    help="'ego' = our method (ego lane + road edges, Bezier); "
+                         "'markings' = conventional lane keeping that follows painted lines only")
+    ap.add_argument("--town", default="Town04")
+    ap.add_argument("--host", default="localhost")
+    ap.add_argument("--port", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--spawn", type=int, default=-1, help="spawn point index (-1 = automatic)")
+    ap.add_argument("--clear-dist", type=float, default=250.0,
+                    help="metres of junction-free road needed ahead of the start point (lower for small towns)")
+    ap.add_argument("--speed", type=float, default=35.0, help="cruise speed in clear weather, km/h")
+    ap.add_argument("--snow-start", type=float, default=0.0)
+    ap.add_argument("--snow-end", type=float, default=1.0)
+    ap.add_argument("--snow-delay", type=float, default=8.0, help="seconds of clear road first")
+    ap.add_argument("--snow-ramp", type=float, default=25.0, help="seconds to go from start to end level")
+    ap.add_argument("--duration", type=float, default=75.0, help="simulated seconds")
+    ap.add_argument("--video", default=None)
+    ap.add_argument("--no-show", action="store_true")
+    ap.add_argument("--steer-smooth", type=float, default=0.5,
+                    help="steering smoothing 0..1 (share of the old command kept each step; was 0.7)")
+    ap.add_argument("--lane-smooth", type=float, default=0.35,
+                    help="lane-centre smoothing over time 0..1 (share of the old estimate kept; was 0.5)")
+    ap.add_argument("--a-lat", type=float, default=1.0,
+                    help="allowed sideways acceleration in bends, m/s^2 (lower = slower in bends; was 1.5)")
+    ap.add_argument("--keep-right", type=float, default=0.7,
+                    help="ignore the AI own lane when it is this many m left of the remembered lane position")
+    args = ap.parse_args()
+
+    label = args.label or ("Ground truth" if args.model == "gt" else os.path.basename(args.model.rstrip("\\/")))
+    video_path = args.video or "demo_" + re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_").lower() + ".mp4"
+    rng = random.Random(args.seed)
+    print("lane logic: edge memory v2 (left + right road edge)")
+
+    perception = None
+    if args.model != "gt":
+        from perception.infer import LanePerception
+        perception = LanePerception(args.model)
+
+    client = C.connect(args.host, args.port, timeout=60.0)
+    world = C.load_town(client, args.town)
+    world_map = world.get_map()
+    world.set_weather(carla.WeatherParameters(cloudiness=60, sun_altitude_angle=35, sun_azimuth_angle=120,
+                                              fog_density=3, wetness=0, precipitation=0))
+    K = C.intrinsics()
+    bev = BirdsEye(K, cam_xyz=(C.FRONT_CAM.location.x, C.FRONT_CAM.location.y, C.FRONT_CAM.location.z),
+                   pitch_deg=C.FRONT_CAM.rotation.pitch)
+    estimator = LaneEstimator(bev, mode=args.lanes, smooth=args.lane_smooth, keep_right_m=args.keep_right)
+    snow = SnowRenderer(tags=dict(road=C.TAG_ROAD, roadline=C.TAG_ROADLINE, sidewalk=C.TAG_SIDEWALK,
+                                  terrain=C.TAG_TERRAIN, ground=C.TAG_GROUND), seed=args.seed)
+    spawn_points = world_map.get_spawn_points()
+    spawn = spawn_points[args.spawn] if args.spawn >= 0 else pick_spawn(world_map, spawn_points, rng, args.clear_dist)
+
+    actors, writer = [], None
+    with C.SyncMode(world, None, fps=FPS):
+        try:
+            vehicle = C.spawn_vehicle(world, spawn)
+            actors.append(vehicle)
+            front, q_front = C.spawn_camera(world, vehicle, C.FRONT_CAM, "rgb")
+            front_sem, q_front_sem = C.spawn_camera(world, vehicle, C.FRONT_CAM, "semantic")
+            chase, q_chase = C.spawn_camera(world, vehicle, C.CHASE_CAM, "rgb")
+            chase_sem, q_chase_sem = C.spawn_camera(world, vehicle, C.CHASE_CAM, "semantic")
+            actors += [front, front_sem, chase, chase_sem]
+            collisions = []
+            col_bp = world.get_blueprint_library().find("sensor.other.collision")
+            col = world.spawn_actor(col_bp, carla.Transform(), attach_to=vehicle)
+            col.listen(lambda e: collisions.append(e.frame))
+            actors.append(col)
+
+            phys = vehicle.get_physics_control()
+            max_steer = max(w.max_steer_angle for w in phys.wheels) or 70.0
+            pp = PurePursuit(max_steer_deg=max_steer)
+            pid = SpeedPID()
+
+            for _ in range(10):
+                world.tick()
+            scorer = StartLaneTracker(world_map, vehicle)
+            writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), FPS, (1280, 720))
+
+            n, dist, clean_dist, departed_at, off_time, steer_cmd = 0, 0.0, 0.0, None, 0.0, 0.0
+            status = "IN LANE"
+            t_wall = time.time()
+            while n < args.duration * FPS:
+                frame = world.tick()
+                n += 1
+                t = n / FPS
+                f_img = C.get_frame(q_front, frame)
+                front_rgb, front_tags = C.to_bgr(f_img), C.to_tags(C.get_frame(q_front_sem, frame))
+                chase_rgb, chase_tags = C.to_bgr(C.get_frame(q_chase, frame)), C.to_tags(C.get_frame(q_chase_sem, frame))
+
+                level = snow_schedule(t, args.snow_start, args.snow_end, args.snow_ramp, args.snow_delay)
+                front_snowy = snow.apply(front_rgb, front_tags, level)
+                chase_snowy = snow.apply(chase_rgb, chase_tags, level)
+
+                # ---- perception
+                if perception is None:
+                    ego, _ = C.ego_lane_mask(world_map, vehicle.get_location(), f_img.transform, K)
+                    cls_map = C.build_label(front_tags, ego, roadside=True)
+                else:
+                    cls_map, _ = perception.predict(front_snowy)
+                lane = estimator.update(cls_map)
+
+                # ---- control
+                speed = C.vehicle_speed(vehicle)
+                s = pp.steer(lane["center"], speed)
+                steer_cmd = args.steer_smooth * steer_cmd + (1 - args.steer_smooth) * s if s is not None else 0.9 * steer_cmd
+                target = args.speed / 3.6 * (1.0 - 0.4 * level)
+                if lane["center"] is None or lane["source"].startswith("lost"):
+                    target = min(target, 3.0)
+                v_curve = curve_speed(lane["center"], a_lat=args.a_lat)                     # slow down BEFORE sharp bends
+                if v_curve is not None:
+                    target = min(target, v_curve)
+                throttle, brake = pid.step(target, speed, 1.0 / FPS)
+                vehicle.apply_control(carla.VehicleControl(throttle=throttle, brake=brake, steer=steer_cmd))
+
+                # ---- ground-truth scoring (not used for driving)
+                offset, lane_w = scorer.update(vehicle)
+                dist += speed / FPS
+                in_lane = abs(offset) < lane_w / 2 - 0.4
+                if in_lane:
+                    off_time = 0.0
+                    if departed_at is None:
+                        clean_dist = dist
+                else:
+                    off_time += 1.0 / FPS
+                    if departed_at is None and off_time > 0.5:
+                        departed_at = t
+                status = "IN LANE" if in_lane else "LEFT THE LANE"
+                if collisions:
+                    status = "COLLISION"
+
+                # ---- render 1280x720
+                top = np.hstack([chase_snowy, overlay_front(front_snowy, cls_map, bev, lane["center"], args.lanes)])
+                bev_img = draw_bev(bev, lane, pp.target, args.lanes)
+                bev_img = cv2.resize(bev_img, (int(bev_img.shape[1] * 360 / bev_img.shape[0]), 360))
+                panel = np.full((360, 1280 - bev_img.shape[1], 3), 25, np.uint8)
+                canvas = np.vstack([top, np.hstack([bev_img, panel])])
+                x0 = bev_img.shape[1] + 25
+                text(canvas, label, (x0, 410), 1.0, (0, 220, 255), 2)
+                text(canvas, f"Snow level: {level * 100:3.0f}%", (x0, 455))
+                cv2.rectangle(canvas, (x0 + 260, 440), (x0 + 560, 458), (90, 90, 90), -1)
+                cv2.rectangle(canvas, (x0 + 260, 440), (x0 + 260 + int(300 * level), 458), (255, 255, 255), -1)
+                text(canvas, f"Speed: {speed * 3.6:4.1f} km/h   Steering: {steer_cmd:+.2f}", (x0, 495))
+                text(canvas, f"Lane found from: {lane['source']}", (x0, 535))
+                if "mem" in lane:
+                    ml, mr = lane["mem"]
+                    fmt = lambda v: "--" if v is None else f"{v:.1f} m"
+                    text(canvas, f"edge memory: left {fmt(ml)} / right {fmt(mr)}   {lane.get('why', '')}",
+                         (x0, 553), 0.45, (170, 170, 170), 1)
+                text(canvas, f"Distance driven: {dist:6.0f} m", (x0, 575))
+                text(canvas, f"Distance without leaving lane: {clean_dist:6.0f} m", (x0, 615))
+                text(canvas, f"Offset from starting lane centre: {offset:+.2f} m", (x0, 655))
+                text(canvas, status, (x0, 700), 1.0,
+                     (0, 220, 0) if status == "IN LANE" else (0, 0, 255), 3)
+                text(canvas, "chase camera", (10, 25), 0.6)
+                text(canvas, "car's camera + AI lane markings (yellow) + path (red)" if args.lanes == "markings"
+                     else "car's camera + AI: lane (green), roadside (orange), path (red)", (650, 25), 0.6)
+                text(canvas, "top-down: markings" if args.lanes == "markings" else "top-down: Bezier lane", (10, 385), 0.6)
+                writer.write(canvas)
+
+                if not args.no_show:
+                    cv2.imshow("SnowDrive demo", canvas)
+                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                        break
+                if collisions or (departed_at is not None and off_time > 4.0):
+                    for _ in range(FPS * 2):                       # show the failure for 2 more seconds
+                        writer.write(canvas)
+                    break
+
+            print(f"\n{label}: drove {dist:.0f} m in {t:.0f} s, {clean_dist:.0f} m without leaving the lane"
+                  + ("" if departed_at is None else f", left the lane at t = {departed_at:.1f} s")
+                  + (", COLLISION" if collisions else ""))
+            print(f"video saved: {os.path.abspath(video_path)}  (wall time {time.time() - t_wall:.0f} s)")
+        finally:
+            if writer is not None:
+                writer.release()
+            C.destroy(actors)
+            cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

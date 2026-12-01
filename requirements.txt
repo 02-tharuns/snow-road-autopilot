@@ -1,0 +1,9 @@
+# Python 3.10 (carla 0.9.15 has no wheel for 3.12)
+carla==0.9.15
+numpy<2
+opencv-python
+scipy
+pygame
+transformers
+# PyTorch: install separately with CUDA 12.8, e.g.
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
