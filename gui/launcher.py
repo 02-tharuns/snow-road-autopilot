@@ -1,4 +1,5 @@
 """SnowDrive launcher: pick a map, start point and car, then run the self-driving demo with one click.
+The "Real video" tab runs the same lane AI on a recorded winter video (e.g. CADC) and draws our lane on it.
 
 Run from the project folder (CARLA can be started from the window):
     python -m gui.launcher            or double-click run_gui.bat
@@ -48,6 +49,15 @@ MAPS = {
 
 RESULT_RE = re.compile(r"^(.+?): drove (\d+) m in (\d+) s, (\d+) m without leaving the lane(.*)$")
 VIDEO_RE = re.compile(r"^video saved: (.+?\.mp4)")
+
+# real video (demo/run_video.py output)
+RV_RESULT_RE = re.compile(r"^RESULT (.+?): (\d+) frames, ([\d.]+) FPS overall, AI (\d+) ms/frame")
+RV_SRC_RE = re.compile(r"^lane from (.+?)\s+([\d.]+)%$")
+RV_VIDEO_RE = re.compile(r"^video: (.+?\.mp4)$")
+CAMERA_RE = re.compile(r"camera: --height ([-\d.]+) --pitch ([-\d.]+) --yaw ([-\d.]+) --crop-y ([-\d.]+)"
+                       r" --hood ([-\d.]+)")
+IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp")
+VIDEO_EXT = (".mp4", ".avi", ".mov", ".mkv")
 
 
 SETTINGS_FILE = os.path.join(ROOT, ".snowdrive_gui.json")      # per computer, ignored by git
@@ -163,6 +173,63 @@ ROUTES = {
 }
 
 
+def find_calib(path):
+    """CADC layout <date>/<sequence>/image_0X/data -> <date>/calib/0X.yaml (None if there is none)."""
+    m = re.search(r"image_(\d\d)", path.replace("\\", "/"))
+    cam = m.group(1) if m else "00"
+    d = os.path.abspath(path)
+    for _ in range(6):
+        c = os.path.join(d, "calib", f"{cam}.yaml")
+        if os.path.isfile(c):
+            return c
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
+def video_name(path):
+    """Short name for the results: 'CADC 2019_02_27/0059' for a CADC folder, else the file or folder name."""
+    m = re.search(r"(\d{4}_\d\d_\d\d)/(\d{4})/", path.replace("\\", "/") + "/")
+    if m:
+        return f"CADC {m.group(1)}/{m.group(2)}"
+    p = path.rstrip("/\\")
+    name = os.path.basename(p)
+    if name.lower() == "data":                      # .../image_00/data -> the folder above
+        name = os.path.basename(os.path.dirname(os.path.dirname(p))) or name
+    return name or path
+
+
+def camera_args(cam):
+    return ["--height", f"{cam['height']:.2f}", "--pitch", f"{cam['pitch']:.1f}", "--yaw", f"{cam['yaw']:.1f}",
+            "--crop-y", f"{cam['crop']:.2f}", "--hood", f"{cam['hood']:.2f}"]
+
+
+def video_source_args(inp, calib, fov):
+    return ["--input", inp] + (["--calib", calib] if calib else ["--fov", f"{fov:g}"])
+
+
+def video_command(car, model, inp, calib, fov, cam, live, realtime):
+    """Command line for one real-video run (same as typing it in cmd)."""
+    label = f"{car['name']} on {video_name(inp)}"
+    cmd = [python_exe(), "-m", "demo.run_video", "--model", model, "--lanes", car["lanes"]] + \
+        video_source_args(inp, calib, fov) + camera_args(cam) + ["--label", label]
+    if realtime:
+        cmd.append("--realtime")
+    if not live:
+        cmd.append("--no-show")
+    return cmd, label
+
+
+def model_folders():
+    d = os.path.join(ROOT, "models")
+    try:
+        return [os.path.join("models", n) for n in sorted(os.listdir(d)) if os.path.isdir(os.path.join(d, n))]
+    except OSError:
+        return []
+
+
 def demo_command(car, town, seed, duration, clear_dist, snow_end, snow_delay, snow_ramp, live, speed,
                  route="straight"):
     """Command line for one demo run (same as typing it in cmd)."""
@@ -200,6 +267,7 @@ class Launcher(tk.Tk):
         self.jobs = []                 # runs still to do in this session (for "Both")
         self.videos = {}               # car key -> last video path
         self.last_video = None
+        self.rv_pending = None         # real-video result being read (RESULT line, then 'lane from' lines)
         self._style()
         self._build()
         self._on_map()
@@ -240,8 +308,17 @@ class Launcher(tk.Tk):
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(14, 0))
 
+        # --- two tabs: simulator demo, real video
+        self.tabs = ttk.Notebook(left)
+        self.tabs.pack(fill="x")
+        sim = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        vid = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        self.tabs.add(sim, text="  Simulator (CARLA)  ")
+        self.tabs.add(vid, text="  Real video  ")
+        self.tabs.bind("<<NotebookTabChanged>>", self._on_tab)
+
         # --- CARLA
-        box = ttk.LabelFrame(left, text=" 1 · Simulator ", padding=10)
+        box = ttk.LabelFrame(sim, text=" 1 · Simulator ", padding=10)
         box.pack(fill="x")
         row = ttk.Frame(box)
         row.pack(fill="x")
@@ -255,16 +332,9 @@ class Launcher(tk.Tk):
         prow.pack(fill="x", pady=(6, 0))
         ttk.Entry(prow, textvariable=self.carla_path, width=30).pack(side="left", fill="x", expand=True)
         ttk.Button(prow, text="…", width=3, command=self._pick_carla).pack(side="left", padx=(4, 0))
-        prow = ttk.Frame(box)
-        prow.pack(fill="x", pady=(6, 0))
-        self.py_dot = tk.Label(prow, text="●", fg="#c90", font=("Segoe UI", 14))
-        self.py_dot.pack(side="left")
-        self.py_txt = ttk.Label(prow, text="Python: looking for the environment...")
-        self.py_txt.pack(side="left", padx=4, fill="x", expand=True)
-        ttk.Button(prow, text="…", width=3, command=self._pick_python).pack(side="left", padx=(4, 0))
 
         # --- scenario
-        box = ttk.LabelFrame(left, text=" 2 · Scenario ", padding=10)
+        box = ttk.LabelFrame(sim, text=" 2 · Scenario ", padding=10)
         box.pack(fill="x", pady=(10, 0))
         self.car = tk.StringVar(value=BOTH)
         ttk.Label(box, text="Car").grid(row=0, column=0, sticky="w")
@@ -298,7 +368,7 @@ class Launcher(tk.Tk):
         self.clear_dist = tk.DoubleVar()
 
         # --- snow
-        box = ttk.LabelFrame(left, text=" 3 · Snow ", padding=10)
+        box = ttk.LabelFrame(sim, text=" 3 · Snow ", padding=10)
         box.pack(fill="x", pady=(10, 0))
         self.snow_end = tk.DoubleVar(value=100)
         self.snow_delay = tk.DoubleVar()
@@ -310,9 +380,18 @@ class Launcher(tk.Tk):
         ttk.Checkbutton(box, text="Live window (drag the snow slider while driving)", variable=self.live) \
             .grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        # --- actions
-        box = ttk.Frame(left, padding=(0, 12, 0, 0))
+        self._build_video(vid)
+
+        # --- actions (both tabs)
+        box = ttk.Frame(left, padding=(0, 10, 0, 0))
         box.pack(fill="x")
+        prow = ttk.Frame(box)
+        prow.pack(fill="x", pady=(0, 6))
+        self.py_dot = tk.Label(prow, text="●", fg="#c90", font=("Segoe UI", 14))
+        self.py_dot.pack(side="left")
+        self.py_txt = ttk.Label(prow, text="Python: looking for the environment...")
+        self.py_txt.pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Button(prow, text="…", width=3, command=self._pick_python).pack(side="left", padx=(4, 0))
         self.run_btn = ttk.Button(box, text="▶  Run demo", style="Run.TButton", command=self._run)
         self.run_btn.pack(fill="x")
         self.stop_btn = ttk.Button(box, text="■  Stop", command=self._stop, state="disabled")
@@ -330,7 +409,7 @@ class Launcher(tk.Tk):
         box.pack(fill="x")
         cols = ("car", "map", "dist", "clean", "result")
         self.table = ttk.Treeview(box, columns=cols, show="headings", height=6)
-        for c, w, t in zip(cols, (250, 110, 80, 100, 200),
+        for c, w, t in zip(cols, (300, 95, 90, 100, 170),
                            ("Run", "Map", "Driven", "In lane for", "Result")):
             self.table.heading(c, text=t)
             self.table.column(c, width=w, anchor="w")
@@ -354,6 +433,72 @@ class Launcher(tk.Tk):
         self.log.tag_configure("res", foreground="#7f7", font=("Consolas", 9, "bold"))
         self.log.tag_configure("err", foreground="#f77")
 
+    def _build_video(self, parent):
+        """The Real video tab. Its values are remembered between starts (settings file)."""
+        defaults = dict(input="", calib="", fov=90.0, height=1.6, pitch=-6.0, yaw=0.0, crop=0.5, hood=1.0,
+                        car=list(CARS)[0], model=CARS[list(CARS)[0]]["model"], live=True, realtime=True)
+        saved = load_settings().get("real_video", {})
+        self.rv = {}
+        for k, v in defaults.items():
+            val = saved.get(k, v)
+            kind = tk.BooleanVar if isinstance(v, bool) else tk.DoubleVar if isinstance(v, float) else tk.StringVar
+            try:
+                self.rv[k] = kind(value=val)
+            except (tk.TclError, ValueError):
+                self.rv[k] = kind(value=v)
+
+        box = ttk.LabelFrame(parent, text=" 1 · Video ", padding=10)
+        box.pack(fill="x")
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Entry(row, textvariable=self.rv["input"], width=26).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Folder…", command=self._pick_video_folder).pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="File…", command=self._pick_video_file).pack(side="left", padx=(4, 0))
+        self.rv_info = ttk.Label(box, text="", style="Sub.TLabel", wraplength=380)
+        self.rv_info.pack(anchor="w", pady=(2, 0))
+        self.rv["input"].trace_add("write", lambda *_: self._video_info())
+        ttk.Label(box, text="Camera calibration (.yaml) - found by itself for CADC").pack(anchor="w", pady=(6, 0))
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        ttk.Entry(row, textvariable=self.rv["calib"], width=26).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="…", width=3, command=self._pick_calib).pack(side="left", padx=(4, 0))
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="Field of view without calibration (°)").pack(side="left")
+        ttk.Spinbox(row, from_=40, to=170, increment=5, textvariable=self.rv["fov"], width=6).pack(side="left",
+                                                                                                padx=(6, 0))
+
+        box = ttk.LabelFrame(parent, text=" 2 · Camera position ", padding=10)
+        box.pack(fill="x", pady=(10, 0))
+        fields = (("height", "Height above road (m)", 0.5, 3.0, 0.01),
+                  ("pitch", "Pitch (°, minus = down)", -15, 15, 0.1),
+                  ("yaw", "Yaw (°)", -5, 5, 0.1),
+                  ("crop", "Crop (0 top … 1 bottom)", 0, 1, 0.01),
+                  ("hood", "Bonnet starts at (1 = none)", 0, 1, 0.01))
+        for i, (k, text, lo, hi, step) in enumerate(fields):
+            ttk.Label(box, text=text).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=(0 if i % 2 == 0 else 12, 4))
+            ttk.Spinbox(box, from_=lo, to=hi, increment=step, textvariable=self.rv[k], width=6) \
+                .grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", pady=2)
+        ttk.Button(box, text="Line up camera…", command=self._line_up_camera) \
+            .grid(row=3, column=0, columnspan=4, sticky="we", pady=(8, 0))
+        ttk.Label(box, text="Opens one frame with a road grid and sliders: match the grid to the road, set the "
+                            "bonnet line, press q. The values are filled in here. Once per car / camera.",
+                  style="Sub.TLabel", wraplength=380).grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        box = ttk.LabelFrame(parent, text=" 3 · Lanes ", padding=10)
+        box.pack(fill="x", pady=(10, 0))
+        ttk.Label(box, text="Car").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(box, textvariable=self.rv["car"], values=[BOTH] + list(CARS), state="readonly", width=44) \
+            .grid(row=0, column=1, sticky="we", pady=2)
+        ttk.Label(box, text="AI model (ours)").grid(row=1, column=0, sticky="w")
+        ttk.Combobox(box, textvariable=self.rv["model"], values=model_folders(), width=30) \
+            .grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(box, text="Live window", variable=self.rv["live"]).grid(row=2, column=0, columnspan=2,
+                                                                               sticky="w", pady=(4, 0))
+        ttk.Checkbutton(box, text="Play at the recording's speed (else as fast as possible)",
+                        variable=self.rv["realtime"]).grid(row=3, column=0, columnspan=2, sticky="w")
+        self._video_info()
+
     def _slider(self, parent, row, text, var, lo, hi, unit):
         ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w")
         val = ttk.Label(parent, width=6)
@@ -374,6 +519,123 @@ class Launcher(tk.Tk):
         self.snow_delay.set(delay)
         self.snow_ramp.set(ramp)
         self.map_note.configure(text=note)
+
+    def _on_tab(self, _event=None):
+        if self.proc is None:
+            self.run_btn.configure(text="▶  Run on video" if self._video_tab() else "▶  Run demo")
+
+    def _video_tab(self):
+        return self.tabs.index("current") == 1
+
+    def _video_info(self):
+        p = self.rv["input"].get().strip()
+        if not p:
+            txt = "Choose an image folder (CADC: …\\image_00\\data) or a video file."
+        elif os.path.isdir(p):
+            try:
+                n = sum(f.lower().endswith(IMG_EXT) for f in os.listdir(p))
+            except OSError:
+                n = 0
+            txt = f"{n} images · {video_name(p)}" if n else "No png/jpg images in this folder."
+        elif os.path.isfile(p):
+            txt = f"Video file · {video_name(p)}"
+        else:
+            txt = "Not found."
+        self.rv_info.configure(text=txt)
+
+    def _set_video(self, p):
+        p = os.path.normpath(p)
+        self.rv["input"].set(p)
+        self.rv["calib"].set(find_calib(p) or "")
+
+    def _pick_video_folder(self):
+        p = filedialog.askdirectory(title="Folder with the camera images (CADC: ...\\image_00\\data)",
+                                    initialdir=self.rv["input"].get() or ROOT)
+        if p:
+            self._set_video(p)
+
+    def _pick_video_file(self):
+        p = filedialog.askopenfilename(title="Video file", filetypes=[("Video", " ".join("*" + e for e in VIDEO_EXT)),
+                                                                     ("All", "*")])
+        if p:
+            self._set_video(p)
+
+    def _pick_calib(self):
+        p = filedialog.askopenfilename(title="Camera calibration", filetypes=[("YAML", "*.yaml *.yml"), ("All", "*")])
+        if p:
+            self.rv["calib"].set(os.path.normpath(p))
+
+    def _video_values(self):
+        """The tab's values, checked. None (after a message) if something is missing."""
+        try:
+            v = {k: var.get() for k, var in self.rv.items()}
+        except (tk.TclError, ValueError):
+            messagebox.showerror("Real video", "Please check the numbers in the Real video tab.")
+            return None
+        v["input"], v["calib"] = v["input"].strip(), v["calib"].strip()
+        if not v["input"] or not os.path.exists(v["input"]):
+            messagebox.showerror("Real video", "Choose an image folder or a video file first (1 · Video).")
+            return None
+        if os.path.isdir(v["input"]) and not any(f.lower().endswith(IMG_EXT) for f in os.listdir(v["input"])):
+            messagebox.showerror("Real video", "There are no png/jpg images in this folder.\n\n"
+                                 "For CADC choose the ...\\image_00\\data folder.")
+            return None
+        if v["calib"] and not os.path.isfile(v["calib"]):
+            messagebox.showerror("Real video", f"Calibration file not found:\n{v['calib']}")
+            return None
+        save_settings(real_video=v)
+        return v
+
+    def _line_up_camera(self):
+        if self.proc is not None or not self._python_ready():
+            return
+        v = self._video_values()
+        if v is None:
+            return
+        cmd = [python_exe(), "-m", "demo.run_video"] + video_source_args(v["input"], v["calib"], v["fov"]) + \
+            camera_args(v) + ["--calibrate"]
+        self.jobs = [(dict(key="camera", name="Line up camera"), cmd, "Line up camera")]
+        self.combine_after = False
+        self._write("\nA window opens: move the sliders until the grid matches the road and the red line sits on "
+                    "the bonnet, then press q.\n", "cmd")
+        self._next_job()
+
+    def _camera_values(self, m):
+        for k, val in zip(("height", "pitch", "yaw", "crop", "hood"), m.groups()):
+            self.rv[k].set(float(val))
+        saved = load_settings().get("real_video", {})
+        saved.update({k: self.rv[k].get() for k in ("height", "pitch", "yaw", "crop", "hood")})
+        save_settings(real_video=saved)
+        self._write("Camera values filled in (2 · Camera position).\n", "res")
+
+    def _run_video(self):
+        v = self._video_values()
+        if v is None:
+            return
+        cars = [CARS[k] for k in CARS if k.startswith("Conventional")] + \
+               [CARS[k] for k in CARS if k.startswith("Ours")] if v["car"] == BOTH else [CARS[v["car"]]]
+        models = {c["key"]: (v["model"].strip() or c["model"]) if c["key"] == "ours" else c["model"] for c in cars}
+        missing = [m for m in models.values() if not os.path.isdir(os.path.join(ROOT, m))]
+        if missing:
+            messagebox.showerror("Model missing", "Model folder not found:\n" + "\n".join(missing)
+                                 + f"\n\n(looked in {ROOT})")
+            return
+        self.jobs = []
+        for car in cars:
+            cmd, label = video_command(car, models[car["key"]], v["input"], v["calib"], v["fov"], v,
+                                       v["live"], v["realtime"])
+            self.jobs.append((car, cmd, label))
+        self.combine_after = v["car"] == BOTH
+        self._next_job()
+
+    def _add_video_result(self):
+        r, self.rv_pending = self.rv_pending, None
+        found = r["found"]
+        result = "on every frame ✔" if found >= 99.5 else f"lost on {100 - found:.0f} % of frames"
+        iid = self.table.insert("", 0, values=(r["label"], "Real video", f"{r['frames']} frames",
+                                               f"{found:.0f} % found", result),
+                                tags=("ok" if found >= 90 else "bad",))
+        self.pending_row = iid
 
     def _write(self, s, tag=None):
         self.log.insert("end", s, tag)
@@ -451,12 +713,17 @@ class Launcher(tk.Tk):
         self._write("Starting CARLA... (the dot turns green when it is ready, ~20-60 s)\n", "cmd")
 
     # ------------------------------------------------------------------ running
-    def _run(self):
-        if self.proc is not None:
-            return
+    def _python_ready(self):
         if not self.py_ok:
             messagebox.showerror("Python", "No working Python environment yet.\n\n"
                                  "It is still being searched for, or none was found (see the output on the right).")
+        return self.py_ok
+
+    def _run(self):
+        if self.proc is not None or not self._python_ready():
+            return
+        if self._video_tab():
+            self._run_video()
             return
         if not carla_running():
             if not messagebox.askyesno("CARLA", "CARLA does not seem to be running. Run anyway?"):
@@ -514,8 +781,27 @@ class Launcher(tk.Tk):
                 line = item.replace("\r", "")
                 if not line.strip() or "Redirects are currently not supported" in line:
                     continue
-                m, v = RESULT_RE.match(line.strip()), VIDEO_RE.match(line.strip())
-                if m:
+                st = line.strip()
+                m, v = RESULT_RE.match(st), VIDEO_RE.match(st)
+                rv, src, rvv, cam = RV_RESULT_RE.match(st), RV_SRC_RE.match(st), RV_VIDEO_RE.match(st), \
+                    CAMERA_RE.search(st)
+                if cam:
+                    self._camera_values(cam)
+                    self._write(line, "res")
+                elif rv:
+                    self.rv_pending = dict(label=rv.group(1), frames=int(rv.group(2)), found=0.0)
+                    self._write(line, "res")
+                elif src and self.rv_pending is not None:
+                    if not src.group(1).startswith("lost"):
+                        self.rv_pending["found"] += float(src.group(2))
+                    self._write(line, "res")
+                elif rvv:
+                    if self.rv_pending is not None:
+                        self._add_video_result()
+                    path = rvv.group(1)
+                    self._video_saved(path if os.path.isabs(path) else os.path.join(ROOT, path))
+                    self._write(line)
+                elif m:
                     self._add_result(m)
                     self._write(line, "res")
                 elif v:
@@ -558,6 +844,8 @@ class Launcher(tk.Tk):
 
     def _set_running(self, running, msg=None):
         self.run_btn.configure(state="disabled" if running else "normal")
+        if not running:
+            self._on_tab()
         self.stop_btn.configure(state="normal" if running else "disabled")
         self.status.configure(text=msg or ("Running..." if running else "Ready."))
 

@@ -28,6 +28,10 @@ measured from CARLA's map (not used for driving).
 
 **Demo videos:** `snowdrive_demo_town04.mp4` and `snowdrive_demo_town02.mp4` (conventional left, ours right).
 
+**Real winter video** (CADC dataset, Waterloo, Canada): on a **snow-covered city street with no visible lane markings**
+(sequence 2019_02_27/0059, 100 frames), the AI found its lane on **100 % of the frames**, although it was trained only
+in the simulator. About 20–35 ms per frame, faster than the 10 FPS recording. See [5.8 Real video](#58-real-video-demorun_videopy).
+
 **Fine-tuning effect** (IoU on Town02, a town never used for training, **heavy snow**):
 
 | Detecting... | Clear-trained model | Snow-trained model | Final model (snow + corners + roadside) |
@@ -443,6 +447,32 @@ Each run records a 1280×720 video: chase camera, the car's camera with what the
 top-down lane view, and live stats (snow level, speed, steering, lane source, distance without leaving the lane,
 offset from the true centre, IN LANE / LEFT THE LANE). Two runs are combined side by side.
 
+### 5.8 Real video (`demo/run_video.py`)
+The same perception on **recorded real winter driving**, e.g. the CADC dataset (Canadian Adverse Driving Conditions,
+University of Waterloo): frame → AI → bird's-eye view → lane estimation (Bézier + lane memory) → our lane drawn on the
+video. There is no simulator and no snow painter (the snow is real), and nothing is steered.
+
+- **Camera:** the dataset's calibration file (`calib/00.yaml`: lens and distortion) undistorts the image, which is then
+  scaled and cropped to the 640×360 frames the AI was trained on. Where the camera sits on the car (height, pitch, yaw)
+  is not in that file, so it is **lined up once** by eye: `--calibrate` shows a frame with a 3.5 m lane grid and
+  sliders until the grid matches the real road. The same values work for every sequence from that car.
+- **Bonnet:** the car's bonnet is in the picture; `--hood` marks where it starts and the lane estimation ignores
+  everything below it.
+- **Wider lanes in real snow:** on a snowy street without markings the AI marks the whole driven area between the
+  snowbanks (~5 m), so the "own lane = whole road" limit is 5.5 m here (`--max-lane-width`; 4.6 m in CARLA).
+- **Output:** a 1280×720 video: real image with our lane (green strip, red centre, blue edges; dashed while the lane
+  is held), what the AI sees, the bird's-eye view, and the lane source per frame. At the end it prints on how many
+  frames the lane was found.
+- **No score in metres:** CADC has no lane labels, so this is a visual check of how the simulator-trained AI
+  transfers to real snow, plus the share of frames where the lane was found.
+
+| CADC sequence | Conditions | Lane found |
+|---|---|---|
+| 2019_02_27/0059 | snow-covered city street, no visible markings, falling snow | **100 % of frames** |
+| 2018_03_06/0016 | wet road, grey day, traffic | follows the lane, including with cars close ahead; held through a junction |
+
+The launcher's **Real video** tab does the same with buttons (choose a folder or file, line up the camera, run).
+
 ---
 
 ## 6. Technology Stack
@@ -533,6 +563,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 | **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
 | **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |
 | **Side-by-side video** | Conventional left, ours right; made automatically after a "both" run |
+| **Real video** tab | The same lane AI on a recorded winter video (`demo/run_video.py`): choose an image **folder** (CADC: `...\image_00\data`; the date's `calib\00.yaml` is found by itself) or a video **file** (then set the field of view). **Line up camera…** once per car / camera: match the road grid, set the bonnet line, press `q`; the values are filled in. **Run on video** draws our lane on the real footage; the table shows on how many frames the lane was found. All values are remembered |
 
 **Live window controls** (while the car drives):
 
@@ -564,10 +595,14 @@ All commands are run from the `snowdrive` folder with `.venv\Scripts\python`
 | Conventional car, Town02 | `python -m demo.run_demo --model models\baseline --lanes markings --town Town02 --clear-dist 80 --duration 35 --snow-delay 3 --snow-ramp 12 --label "Conventional Town02"` | ~1 min |
 | Our car, Town02 | `python -m demo.run_demo --model models\snow_roadside --lanes ego --town Town02 --clear-dist 80 --duration 35 --snow-delay 3 --snow-ramp 12 --label "Ours Town02 unseen"` | ~1 min |
 | Side-by-side video | `python -m demo.make_video demo_conventional_town04_seed7.mp4 demo_ours_town04_seed7.mp4 --out snowdrive_demo_town04.mp4` | seconds |
+| Real video: line up the camera (once) | `python -m demo.run_video --input C:\Pulsemo\cadc_small\2019_02_27\0059\image_00\data --calib C:\Pulsemo\cadc_small\2019_02_27\calib\00.yaml --calibrate` | 1 min |
+| Real video: our lane on CADC | `python -m demo.run_video --model models\snow --input C:\Pulsemo\cadc_small\2019_02_27\0059\image_00\data --calib C:\Pulsemo\cadc_small\2019_02_27\calib\00.yaml --fps 10 --height 1.57 --pitch 0.1 --yaw 1.0 --crop-y 0.80 --hood 0.77 --label "Ours on CADC 0059" --realtime` | ~15 s |
 
 Useful demo options: `--seed` (start point), `--town`, `--speed`, `--snow-delay`, `--snow-ramp`, `--duration`,
 `--route` (junctions: `straight`, `random`, `left`, `right`, `left,straight,...`, `none`), `--junction-speed` (15 km/h); tuning:
 `--steer-smooth` (0.5), `--lane-smooth` (0.35), `--a-lat` (1.0 m/s², bend speed), `--keep-right` (0.7 m, lane-memory trigger).
+Real video options: `--fov` (a dashcam video without calibration file), `--start`, `--every`, `--max-frames`,
+`--lanes markings` (conventional), `--max-lane-width` (5.5 m), `--no-show`.
 
 ---
 
@@ -578,9 +613,11 @@ snowdrive/
 ├── run_collect.bat          # data collection, one fresh CARLA per town
 ├── run_collect_bends.bat    # extra data from sharp bends and corners only
 ├── run_gui.bat              # starts the graphical launcher
+├── find_python.bat          # finds the Python environment (.venv, else snowdrive-env* next to the project)
 ├── gui/
-│   └── launcher.py          # Tkinter launcher: pick map / car / snow, run, results table, side-by-side video
-├── requirements.txt
+│   └── launcher.py          # Tkinter launcher: simulator tab + real video tab, results table, side-by-side video
+├── requirements.txt         # pinned package versions (+ the PyTorch install line)
+├── .gitattributes           # keeps .bat files in Windows line endings
 ├── sim/
 │   ├── common.py            # CARLA connection, sync mode, cameras, projection, own-lane labels
 │   ├── snow.py              # snow-covered road effect
@@ -599,6 +636,7 @@ snowdrive/
 │   └── controllers.py       # pure pursuit + PID
 ├── demo/
 │   ├── run_demo.py          # closed-loop self-driving run + video, live snow slider and keys
+│   ├── run_video.py         # our lane on a real recorded video (CADC): camera line-up, bonnet, video + stats
 │   └── make_video.py        # side-by-side video
 ├── alpamayo/                # NVIDIA Alpamayo 2 Edge in replay mode (see alpamayo/SETUP.md)
 └── models/                  # trained models (baseline/, snow/, snow_bends/, snow_roadside/)
@@ -610,7 +648,8 @@ snowdrive/
 
 - **Synthetic snow:** snow is painted onto camera images using the simulator's labels; it is not physically simulated
   (no falling snow, no slippery roads). Real snow looks more varied.
-- **Simulation only:** trained and tested in CARLA; not validated on real roads.
+- **Driving tested in simulation only:** trained in CARLA and driven in CARLA. On real roads the perception was checked
+  on **recordings** (CADC), not driven; CADC has no lane labels, so there is no real-world score in metres.
 - **Snow effect depends on simulator labels**, which a real car would not have. The AI model itself only sees the snowy image.
 - **Conventional baseline** deliberately steers by lane markings only, which is how classic lane keeping works. With our own
   lane-area output, even the clear-trained model would cope better.
@@ -622,7 +661,8 @@ snowdrive/
 
 ## 12. Future Work
 
-- **Real-world check** on winter driving footage from the CADC dataset (Waterloo, Canada).
+- **More real winter footage:** more CADC sequences and other cameras, plus a few hundred hand-labelled real frames
+  to measure the real-world accuracy (and to fine-tune on real snow).
 - **NVIDIA Alpamayo 2 Edge** live in the loop. It currently runs in **replay mode** (`alpamayo/`): a snowy drive is
   recorded in CARLA, Alpamayo plans paths on the recording in WSL, and a video compares its paths with ours.
 - **Lane count from the road width**, shown as "lane 2 of 2" in the HUD, and lane changes on purpose.
@@ -637,4 +677,5 @@ snowdrive/
 2. A. Dosovitskiy et al., *CARLA: An Open Urban Driving Simulator*, CoRL 2017. <https://carla.org>
 3. E. Xie et al., *SegFormer: Simple and Efficient Design for Semantic Segmentation with Transformers*, NeurIPS 2021.
 4. R. C. Coulter, *Implementation of the Pure Pursuit Path Tracking Algorithm*, CMU-RI-TR-92-01, 1992.
+5. M. Pitropov et al., *Canadian Adverse Driving Conditions Dataset*, IJRR 2021. <http://cadcd.uwaterloo.ca>
 5. M. Pitropov et al., *Canadian Adverse Driving Conditions Dataset*, IJRR 2021.
