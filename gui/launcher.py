@@ -440,7 +440,14 @@ class Launcher(tk.Tk):
             messagebox.showerror("CARLA", f"Not found:\n{exe}\n\nPick CarlaUE4.exe with the … button.")
             return
         save_settings(carla=exe)
-        subprocess.Popen([exe, "-ResX=640", "-ResY=360"], cwd=os.path.dirname(exe))
+        try:
+            subprocess.Popen([exe, "-ResX=640", "-ResY=360"], cwd=os.path.dirname(exe))
+        except Exception as e:                       # e.g. Windows refused to start it from this Python
+            msg = f"Could not start CARLA:\n{exe}\n\n{type(e).__name__}: {e}"
+            self._write(msg.replace("\n\n", "\n") + f"\n(window Python: {sys.executable})\n", "err")
+            messagebox.showerror("CARLA", msg + "\n\nYou can start CarlaUE4.exe by hand; the dot turns green "
+                                 "when it is running.")
+            return
         self._write("Starting CARLA... (the dot turns green when it is ready, ~20-60 s)\n", "cmd")
 
     # ------------------------------------------------------------------ running
