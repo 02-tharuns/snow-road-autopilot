@@ -533,6 +533,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 | **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
 | **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |
 | **Side-by-side video** | Conventional left, ours right; made automatically after a "both" run |
+| **Real video** tab | The same lane AI on a recorded winter video (`demo/run_video.py`): choose an image **folder** (CADC: `...\image_00\data`; the date's `calib\00.yaml` is found by itself) or a video **file** (then set the field of view). **Line up camera…** once per car / camera: match the road grid, set the bonnet line, press `q`; the values are filled in. **Run on video** draws our lane on the real footage; the table shows on how many frames the lane was found. All values are remembered |
 
 **Live window controls** (while the car drives):
 
