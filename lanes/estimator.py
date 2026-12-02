@@ -75,7 +75,7 @@ class LaneEstimator:
        mode='markings' : painted lane markings only (how a conventional lane-keeping system works)"""
 
     def __init__(self, bev, lane_width=3.5, row_step=4, min_points=8, smooth=0.5, hold_frames=30, mode="ego",
-                 step=1.0, max_steps=40, keep_right_m=0.7, mem_rate=0.03):
+                 step=1.0, max_steps=40, keep_right_m=0.7, mem_rate=0.03, max_lane_w=4.6):
         self.mode = mode
         self.bev = bev
         self.lane_width = lane_width
@@ -94,6 +94,7 @@ class LaneEstimator:
         self.mem_rate = mem_rate        # how fast the memory follows (per frame; 0.03 at 20 FPS = ~1.5 s)
         self._edge_l = self._edge_r = None
         self.keep_right_m = keep_right_m  # own lane this far LEFT of the right-hand-lane estimate -> keep right
+        self.max_lane_w = max_lane_w      # own lane wider than this = the AI marked the whole road (CARLA: 4.6 m)
 
     # -------------------------------------------------------------- helpers
     def _lookup(self, mask, pts):
@@ -380,7 +381,7 @@ class LaneEstimator:
         if lane_c is not None:
             side = _mean_dy(lane_c, self._road_mid, self.x_grid) if edge_c is not None else np.nan
             jump = _mean_dy(lane_c, self.center, self.x_grid, x_max=10.0) if self.center is not None else np.nan
-            if raw_w > 4.6 or (road_w and road_w >= 5.0 and raw_w > 0.7 * road_w):
+            if raw_w > self.max_lane_w or (road_w and road_w >= 5.0 and raw_w > 0.7 * road_w):
                 why = "own lane = whole road"
             elif np.isfinite(side) and side < -lane_w / 4:
                 why = "own lane on the left half"
