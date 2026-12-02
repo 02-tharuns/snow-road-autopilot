@@ -6,7 +6,6 @@ REM Usage:  run_collect.bat                -> all towns
 REM         run_collect.bat Town05 Town02  -> only the towns you list
 
 set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
-set PY=C:\Pulsemo\snowdrive-env\Scripts\python.exe
 set OUT=C:\Pulsemo\data\raw
 set FRAMES=2000
 
@@ -14,6 +13,12 @@ set TOWNS=%*
 if "%TOWNS%"=="" set TOWNS=Town01 Town03 Town04 Town05 Town10HD_Opt Town02
 
 cd /d %~dp0
+call "%~dp0find_python.bat" "import carla, cv2"
+if not defined PY (
+    echo No working Python environment found. See requirements.txt for the setup.
+    exit /b 1
+)
+echo Using %PY%
 for %%T in (%TOWNS%) do (
     echo.
     echo ===== %%T : starting CARLA directly in this town =====

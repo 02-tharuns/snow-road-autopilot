@@ -5,7 +5,10 @@ __pycache__/
 .venv/
 venv/
 env/
-snowdrive-env/
+snowdrive-env*/
+
+# ---- Launcher settings (chosen Python, last used values; per computer)
+.snowdrive_gui.json
 
 # ---- Trained models (large: share via GitHub Releases or a drive link instead)
 models/

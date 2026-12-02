@@ -2,7 +2,6 @@
 REM Extra training data: sharp bends and single-path corners, from the TRAINING towns only
 REM (Town02 stays unseen). One fresh CARLA per town, at most ~4 minutes of collecting per town.
 set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
-set PY=C:\Pulsemo\snowdrive-env\Scripts\python.exe
 set OUT=C:\Pulsemo\data\bends
 set FRAMES=500
 
@@ -10,6 +9,12 @@ set TOWNS=%*
 if "%TOWNS%"=="" set TOWNS=Town01 Town03 Town05 Town10HD_Opt Town04
 
 cd /d %~dp0
+call "%~dp0find_python.bat" "import carla, cv2"
+if not defined PY (
+    echo No working Python environment found. See requirements.txt for the setup.
+    exit /b 1
+)
+echo Using %PY%
 for %%T in (%TOWNS%) do (
     echo.
     echo ===== %%T : bends and corners =====

@@ -35,7 +35,7 @@ alpamayo.record    ──►     run_alpamayo.py           ──►     alpamay
 
 1. **Record** (Windows, CARLA running, from `C:\Pulsemo\snowdrive`), about 60 s of simulated driving:
    ```
-   C:\Pulsemo\snowdrive-env\Scripts\python -m alpamayo.record --model models\snow --out C:\Pulsemo\alpamayo_rec
+   .venv\Scripts\python -m alpamayo.record --model models\snow --out C:\Pulsemo\alpamayo_rec
    ```
 2. **Close CARLA**, then in Ubuntu test **one** query first:
    ```
@@ -49,7 +49,7 @@ alpamayo.record    ──►     run_alpamayo.py           ──►     alpamay
    ```
 3. **Video** (Windows):
    ```
-   C:\Pulsemo\snowdrive-env\Scripts\python -m alpamayo.make_video --rec C:\Pulsemo\alpamayo_rec --out demo_alpamayo.mp4
+   .venv\Scripts\python -m alpamayo.make_video --rec C:\Pulsemo\alpamayo_rec --out demo_alpamayo.mp4
    ```
    Add `--show-reasoning` to print Alpamayo's reasoning text on the video.
 

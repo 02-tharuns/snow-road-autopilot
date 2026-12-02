@@ -1,9 +1,14 @@
-# Python 3.10 (carla 0.9.15 has no wheel for 3.12)
-carla==0.9.15
-numpy<2
-opencv-python
-scipy
-pygame
-transformers
-# PyTorch: install separately with CUDA 12.8, e.g.
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# SnowDrive Python packages: the versions tested on the RTX 5060 laptop (Python 3.10).
+#
+# Setup, from the snowdrive folder (the environment lives inside it as .venv, which git ignores):
+#   py -3.10 -m venv .venv
+#   .venv\Scripts\python -m pip install -r requirements.txt
+#   .venv\Scripts\python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+# PyTorch comes from its own server (CUDA 12.8 build for the RTX 50 series), so it is installed separately.
+# Use Python 3.10 from python.org: Windows Smart App Control can block the unsigned Python that uv installs.
+carla==0.9.15            # simulator client: only has a Windows package for Python 3.10
+numpy==1.26.4            # carla needs numpy < 2
+opencv-python==4.11.0.86
+scipy==1.15.3
+pygame==2.6.1
+transformers==5.20.2     # SegFormer
