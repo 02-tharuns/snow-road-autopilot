@@ -108,7 +108,7 @@ Trained model  ─────────────────────�
 vs `--lanes ego`) and junction navigation (camera only vs GPS route) differ.
 
 **Not in Git** (on the RTX 5060 laptop only): trained models (`models/`), training data (`C:\Pulsemo\data`), demo videos,
-CARLA and the Python environment. What every file in the repository does: see [10. Repository Structure](#10-repository-structure).
+CARLA and the Python environment (`.venv`, rebuilt from `requirements.txt`). What every file in the repository does: see [10. Repository Structure](#10-repository-structure).
 
 **Demo day:** double-click `run_gui.bat` → **Start CARLA** (wait for the green dot) → Car **Both**, Town02 or Town07,
 start point 7, live window on → **Run demo** → drag **Snow %** while our car drives and press `o` for the AI view →
@@ -471,19 +471,50 @@ the GPU was capped at 40 W.
 
 ## 8. Setup
 
+### Setup on a new PC (checklist)
+
+Windows with an NVIDIA RTX GPU. Keep everything in one parent folder; the launcher and the `.bat` files then find
+CARLA and the Python environment by themselves:
+
+```
+C:\Pulsemo\                  (any name)
+├── snowdrive\               ← git clone of this repository
+│   ├── .venv\               ← Python environment (step 4, not in git)
+│   └── models\              ← trained models (copy, not in git)
+└── WindowsNoEditor\         ← CARLA 0.9.15 (+ AdditionalMaps for Town06 / Town07)
+```
+
+- [ ] **Clone** the repository into the parent folder: `git clone https://github.com/02-tharuns/snow-road-autopilot snowdrive`
+- [ ] **CARLA 0.9.15** into `WindowsNoEditor` next to it (steps 1–3 below). Anywhere else works too: pick
+      `CarlaUE4.exe` once with the **…** button in the launcher, it is remembered.
+- [ ] **Python 3.10 from python.org** and the `.venv` (step 4 below), about 10 minutes.
+- [ ] **Models**: copy the `models` folder (`snow_roadside`, `baseline`, `snow`) from the RTX 5060 laptop into
+      `snowdrive\models`. They are too large for git; to share them, zip the folder and attach it to a GitHub Release.
+- [ ] **Start**: double-click `run_gui.bat`. The Simulator box shows the Python found (green dot, "GPU") and the
+      CARLA path; **Start CARLA**, then **Run demo**.
+- [ ] Optional, for real video: copy a CADC sequence (`image_00` folder + the date's `calib` folder).
+
+Data collection (`run_collect*.bat`) and training write to `C:\Pulsemo\data` by default; change `OUT` in the `.bat`
+files or `--data` / `--out` if the PC uses other folders.
+
+### Step by step
+
 1. Download **`CARLA_0.9.15.zip`** (the Windows **package**, not "Source code") from the links in the release
    description at <https://github.com/carla-simulator/carla/releases/tag/0.9.15>. Extract it to e.g. `C:\Pulsemo\WindowsNoEditor`.
 2. If CARLA reports **"DirectX Runtime required"**, install Microsoft's DirectX End-User Runtime
    (<https://www.microsoft.com/en-us/download/details.aspx?id=35>).
 3. Set `CarlaUE4.exe` and `CarlaUE4\Binaries\Win64\CarlaUE4-Win64-Shipping.exe` to **High performance (NVIDIA)** in
    Windows Settings → Display → Graphics.
-4. Python environment (CARLA 0.9.15 has no package for Python 3.12):
+4. Python environment, **inside the project folder** as `.venv` (git ignores it). CARLA 0.9.15 needs **Python 3.10**:
+   install **Python 3.10.11 from python.org** (64-bit; not uv's Python, whose unsigned files Windows Smart App Control
+   can block). Then, in the `snowdrive` folder:
    ```
-   uv python install 3.10
-   uv venv --python 3.10 C:\Pulsemo\snowdrive-env
-   uv pip install --python C:\Pulsemo\snowdrive-env\Scripts\python.exe carla==0.9.15 pygame numpy opencv-python scipy transformers
-   uv pip install --python C:\Pulsemo\snowdrive-env\Scripts\python.exe torch torchvision --index-url https://download.pytorch.org/whl/cu128
+   py -3.10 -m venv .venv
+   .venv\Scripts\python -m pip install -r requirements.txt
+   .venv\Scripts\python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
    ```
+   `requirements.txt` pins the tested versions. The launcher and the `.bat` files find the environment by themselves
+   (`.venv` in the project, else a `snowdrive-env*` folder next to it), so no paths need to be set.
 5. Start CARLA **without** `-quality-level=Low` (low-quality mode crashed CARLA in several towns):
    ```
    C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe -ResX=640 -ResY=360
@@ -497,7 +528,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 
 | Area | What it does |
 |---|---|
-| **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360 |
+| **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360. Shows the CARLA path and the Python environment used for the runs (found automatically; **…** to choose another, remembered) |
 | **2 · Scenario** | Car: **ours**, **conventional**, or **both** (one after the other); map; start point (seed, 🎲 random); run length; cruise speed; **what to do at junctions** (straight / random / left / right / camera only). Each map fills in sensible defaults |
 | **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
 | **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |
@@ -514,7 +545,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 
 ### Command line
 
-All commands are run from the `snowdrive` folder with `C:\Pulsemo\snowdrive-env\Scripts\python`
+All commands are run from the `snowdrive` folder with `.venv\Scripts\python`
 (written as `python` below).
 
 | Step | Command | Time |

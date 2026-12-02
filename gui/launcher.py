@@ -4,7 +4,14 @@ Run from the project folder (CARLA can be started from the window):
     python -m gui.launcher            or double-click run_gui.bat
 
 The demo itself opens its own live window, where the snow level can be changed with a slider while the car drives.
+
+The window itself only needs plain Python. For the runs it finds the project's environment by itself: the first of
+  1. the one that worked last time   2. .venv inside the project folder   3. snowdrive-env* next to the project folder
+  4. Python 3.10 from the py launcher   5. the Python running this window
+where torch, carla, cv2 and transformers can be imported (so an environment Windows blocks is skipped).
 """
+import glob
+import json
 import os
 import queue
 import random
@@ -43,12 +50,100 @@ RESULT_RE = re.compile(r"^(.+?): drove (\d+) m in (\d+) s, (\d+) m without leavi
 VIDEO_RE = re.compile(r"^video saved: (.+?\.mp4)")
 
 
-def python_exe():
-    """The project's Python (console version, so the demo's output can be read)."""
-    exe = sys.executable
-    if exe.lower().endswith("pythonw.exe"):
+SETTINGS_FILE = os.path.join(ROOT, ".snowdrive_gui.json")      # per computer, ignored by git
+PY_TEST = "import torch, carla, cv2, transformers; print('GPU' if torch.cuda.is_available() else 'CPU only')"
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_python = None                                                   # the environment found for the runs
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**values):
+    s = load_settings()
+    s.update(values)
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2)
+    except OSError:
+        pass
+
+
+def _console(exe):
+    """pythonw.exe -> python.exe (the console version, so a run's output can be read)."""
+    if exe and exe.lower().endswith("pythonw.exe"):
         exe = exe[:-len("pythonw.exe")] + "python.exe"
     return exe
+
+
+def _env_python(folder):
+    return os.path.join(folder, "Scripts", "python.exe") if os.name == "nt" else os.path.join(folder, "bin", "python")
+
+
+def python_candidates():
+    """Places to look for the project's environment, best first (only ones that exist)."""
+    out = []
+
+    def add(p):
+        p = _console(p)
+        if p and os.path.isfile(p) and os.path.normcase(os.path.abspath(p)) not in map(os.path.normcase, out):
+            out.append(os.path.abspath(p))
+
+    add(load_settings().get("python"))
+    add(_env_python(os.path.join(ROOT, ".venv")))
+    for d in sorted(glob.glob(os.path.join(os.path.dirname(ROOT), "snowdrive-env*"))):
+        add(_env_python(d))
+    try:
+        r = subprocess.run(["py", "-3.10", "-c", "import sys; print(sys.executable)"], capture_output=True,
+                           text=True, timeout=20, creationflags=NO_WINDOW)
+        if r.returncode == 0:
+            add(r.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    add(sys.executable)
+    return out
+
+
+def check_python(exe):
+    """(True, 'GPU' / 'CPU only') if this Python can run the demo, else (False, short reason)."""
+    try:
+        r = subprocess.run([exe, "-c", PY_TEST], capture_output=True, text=True, timeout=180, cwd=ROOT,
+                           creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)[:120]
+    if r.returncode == 0:
+        return True, ((r.stdout or "").strip().splitlines() or ["ok"])[-1]
+    lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+    msg = lines[-1] if lines else f"exit code {r.returncode}"
+    if "Application Control policy" in msg:
+        msg = "blocked by Windows (Smart App Control)"
+    elif msg.startswith("ModuleNotFoundError") and "'" in msg:
+        msg = "package missing: " + msg.split("'")[1]
+    return False, msg[:120]
+
+
+def find_carla():
+    """CarlaUE4.exe: the one used last time, else one next to the project folder (WindowsNoEditor, CARLA*),
+    else the usual install places. Returns the best guess even if it does not exist (the … button fixes it)."""
+    parent = os.path.dirname(ROOT)
+    cands = [load_settings().get("carla")]
+    for pat in ("WindowsNoEditor", "CARLA*", os.path.join("CARLA*", "WindowsNoEditor")):
+        cands += [os.path.join(d, "CarlaUE4.exe") for d in sorted(glob.glob(os.path.join(parent, pat)))]
+    cands += [DEFAULT_CARLA, r"C:\carla\WindowsNoEditor\CarlaUE4.exe", r"C:\CARLA_0.9.15\WindowsNoEditor\CarlaUE4.exe"]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return os.path.normpath(c)
+    return load_settings().get("carla") or DEFAULT_CARLA
+
+
+def python_exe():
+    """The project's Python for the runs (found at startup), console version."""
+    return _python or _console(sys.executable)
 
 
 def carla_running(host="localhost", port=2000):
@@ -112,6 +207,11 @@ class Launcher(tk.Tk):
         self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
         self.after(100, self._pump)
         self.after(500, self._check_carla)
+        if not os.path.isfile(self.carla_path.get()):
+            self._write("CarlaUE4.exe not found: pick it once with the … button under Start CARLA "
+                        "(it is remembered).\n", "err")
+        self.py_ok = False
+        threading.Thread(target=self._find_python, args=(python_candidates,), daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._close)
 
     # ------------------------------------------------------------------ layout
@@ -150,11 +250,18 @@ class Launcher(tk.Tk):
         self.carla_txt = ttk.Label(row, text="CARLA not running")
         self.carla_txt.pack(side="left", padx=4)
         ttk.Button(box, text="Start CARLA", command=self._start_carla).pack(fill="x", pady=(8, 0))
-        self.carla_path = tk.StringVar(value=DEFAULT_CARLA)
+        self.carla_path = tk.StringVar(value=find_carla())
         prow = ttk.Frame(box)
         prow.pack(fill="x", pady=(6, 0))
         ttk.Entry(prow, textvariable=self.carla_path, width=30).pack(side="left", fill="x", expand=True)
         ttk.Button(prow, text="…", width=3, command=self._pick_carla).pack(side="left", padx=(4, 0))
+        prow = ttk.Frame(box)
+        prow.pack(fill="x", pady=(6, 0))
+        self.py_dot = tk.Label(prow, text="●", fg="#c90", font=("Segoe UI", 14))
+        self.py_dot.pack(side="left")
+        self.py_txt = ttk.Label(prow, text="Python: looking for the environment...")
+        self.py_txt.pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Button(prow, text="…", width=3, command=self._pick_python).pack(side="left", padx=(4, 0))
 
         # --- scenario
         box = ttk.LabelFrame(left, text=" 2 · Scenario ", padding=10)
@@ -278,10 +385,51 @@ class Launcher(tk.Tk):
         self.carla_txt.configure(text="CARLA running (port 2000)" if ok else "CARLA not running")
         self.after(2000, self._check_carla)
 
+    # ------------------------------------------------------------------ Python environment
+    def _find_python(self, candidates):
+        """Background thread: test the candidates in order and take the first that can run the demo."""
+        cands = candidates() if callable(candidates) else candidates
+        for exe in cands:
+            self.lines.put(("__py__", "check", exe, ""))
+            ok, msg = check_python(exe)
+            self.lines.put(("__py__", "ok" if ok else "bad", exe, msg))
+            if ok:
+                return
+        self.lines.put(("__py__", "none", "", ""))
+
+    def _py_event(self, kind, exe, msg):
+        global _python
+        name = os.path.basename(os.path.dirname(os.path.dirname(exe))) if exe else ""
+        if kind == "check":
+            self.py_dot.configure(fg="#c90")
+            self.py_txt.configure(text=f"Python: testing {name} ...")
+        elif kind == "bad":
+            self._write(f"Python {exe}: not usable ({msg})\n", "err")
+        elif kind == "ok":
+            _python, self.py_ok = exe, True
+            save_settings(python=exe)
+            self.py_dot.configure(fg="#1a7f37")
+            self.py_txt.configure(text=f"Python: {name} ({msg})")
+            self._write(f"Python for the runs: {exe} ({msg})\n", "cmd")
+        else:
+            self.py_dot.configure(fg="#c33")
+            self.py_txt.configure(text="Python: no working environment")
+            self._write("No Python environment can run the demo. Set one up as described in requirements.txt "
+                        "(python.org Python 3.10, .venv in the project folder), or pick one with the … button.\n",
+                        "err")
+
+    def _pick_python(self):
+        p = filedialog.askopenfilename(title="python.exe of the project's environment",
+                                       filetypes=[("Python", "python.exe pythonw.exe python"), ("All", "*")])
+        if p:
+            self.py_ok = False
+            threading.Thread(target=self._find_python, args=([_console(p)],), daemon=True).start()
+
     def _pick_carla(self):
         p = filedialog.askopenfilename(title="CarlaUE4.exe", filetypes=[("CARLA", "CarlaUE4.exe"), ("exe", "*.exe")])
         if p:
-            self.carla_path.set(p)
+            self.carla_path.set(os.path.normpath(p))
+            save_settings(carla=os.path.normpath(p))          # remembered for the next start
 
     def _start_carla(self):
         exe = self.carla_path.get()
@@ -289,14 +437,26 @@ class Launcher(tk.Tk):
             messagebox.showinfo("CARLA", "CARLA is already running.")
             return
         if not os.path.exists(exe):
-            messagebox.showerror("CARLA", f"Not found:\n{exe}")
+            messagebox.showerror("CARLA", f"Not found:\n{exe}\n\nPick CarlaUE4.exe with the … button.")
             return
-        subprocess.Popen([exe, "-ResX=640", "-ResY=360"], cwd=os.path.dirname(exe))
+        save_settings(carla=exe)
+        try:
+            subprocess.Popen([exe, "-ResX=640", "-ResY=360"], cwd=os.path.dirname(exe))
+        except Exception as e:                       # e.g. Windows refused to start it from this Python
+            msg = f"Could not start CARLA:\n{exe}\n\n{type(e).__name__}: {e}"
+            self._write(msg.replace("\n\n", "\n") + f"\n(window Python: {sys.executable})\n", "err")
+            messagebox.showerror("CARLA", msg + "\n\nYou can start CarlaUE4.exe by hand; the dot turns green "
+                                 "when it is running.")
+            return
         self._write("Starting CARLA... (the dot turns green when it is ready, ~20-60 s)\n", "cmd")
 
     # ------------------------------------------------------------------ running
     def _run(self):
         if self.proc is not None:
+            return
+        if not self.py_ok:
+            messagebox.showerror("Python", "No working Python environment yet.\n\n"
+                                 "It is still being searched for, or none was found (see the output on the right).")
             return
         if not carla_running():
             if not messagebox.askyesno("CARLA", "CARLA does not seem to be running. Run anyway?"):
@@ -345,6 +505,9 @@ class Launcher(tk.Tk):
         try:
             while True:
                 item = self.lines.get_nowait()
+                if isinstance(item, tuple) and item[0] == "__py__":
+                    self._py_event(*item[1:])
+                    continue
                 if isinstance(item, tuple):
                     self._job_done(item[1])
                     continue
