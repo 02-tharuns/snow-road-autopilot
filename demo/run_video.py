@@ -11,13 +11,15 @@ Run from the repository folder (needs the trained model, so on the PC with PyTor
 
     2. Run the model on the video:
          python -m demo.run_video --model models\\snow --input <...>\\image_00\\data --calib <...>\\00.yaml --fps 10 ^
-                                  --height 1.9 --pitch -6 --label "Ours on CADC"
+                                  --height 1.9 --pitch -6 --hood 0.85 --label "Ours on CADC"
 
     Any dashcam video works too: --input clip.mp4 and --fov <horizontal field of view in degrees> instead of --calib.
 
 --input  : a folder of images (sorted by name: png / jpg) or a video file.
 --calib  : camera calibration in ROS camera_info / OpenCV YAML (camera_matrix + distortion_coefficients),
            as in the CADC calib folder. The image is undistorted with it.
+--hood   : where the car's bonnet starts (fraction of the image height, 1 = no bonnet). Everything below it is
+           ignored by the lane estimation: the AI never saw a bonnet in CARLA and paints it as part of our lane.
 Keys: q / Esc = stop, space = pause.  Writes video_<label>.mp4.
 
 There is no ground truth for lanes in CADC, so there is no score: this is a visual check of how well the
@@ -110,7 +112,7 @@ def load_calib(path):
 class CameraModel:
     """Undistort -> scale -> crop to 640x360, and the matching bird's-eye view (flat road)."""
 
-    def __init__(self, w, h, K, D=None, height=1.6, pitch=-6.0, yaw=0.0, crop_y=0.5):
+    def __init__(self, w, h, K, D=None, height=1.6, pitch=-6.0, yaw=0.0, crop_y=0.5, hood=1.0):
         self.w, self.h = w, h
         self.maps = None
         if D is not None and np.any(np.abs(D) > 1e-9):
@@ -118,10 +120,12 @@ class CameraModel:
             self.maps = cv2.initUndistortRectifyMap(K, D, None, newK, (w, h), cv2.CV_16SC2)
             K = newK
         self.K0 = K.astype(np.float64)
-        self.set(height, pitch, yaw, crop_y)
+        self.set(height, pitch, yaw, crop_y, hood)
 
-    def set(self, height, pitch, yaw, crop_y):
+    def set(self, height, pitch, yaw, crop_y, hood=None):
         self.height, self.pitch, self.yaw, self.crop_y = height, pitch, yaw, crop_y
+        if hood is not None:
+            self.hood = hood
         s = max(OUT_W / self.w, OUT_H / self.h)
         self.size = (int(round(self.w * s)), int(round(self.h * s)))
         self.ox = (self.size[0] - OUT_W) // 2
@@ -135,7 +139,9 @@ class CameraModel:
         self.bev = BirdsEye(K, cam_xyz=(CAM_X, 0.0, height), pitch_deg=pitch)
         # the real image is not centred on the principal point: recompute which bird's-eye cells are in view
         mx, my = self.bev.map_x, self.bev.map_y
-        self.bev.visible = (mx >= 0) & (mx < OUT_W - 1) & (my >= 0) & (my < OUT_H - 1)
+        # bonnet: rows from hood_row down are not road (in the full frame, so it stays put when the crop changes)
+        self.hood_row = int(np.clip(round(self.hood * self.size[1]) - self.oy, 0, OUT_H))
+        self.bev.visible = (mx >= 0) & (mx < OUT_W - 1) & (my >= 0) & (my < min(OUT_H, self.hood_row) - 1)
 
     def prep(self, frame):
         if frame.shape[1] != self.w or frame.shape[0] != self.h:
@@ -183,9 +189,25 @@ def draw_grid(img, cam):
     cv2.line(img, (0, hv), (OUT_W, hv), (255, 0, 255), 1, cv2.LINE_AA)
 
 
+def dashed(img, px, color, th=3, on=14, off=10):
+    """Dashed polyline (pixel points)."""
+    seg = np.linalg.norm(np.diff(px, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    for a in np.arange(0.0, s[-1], on + off):
+        t = np.linspace(a, min(a + on, s[-1]), 6)
+        pts = np.stack([np.interp(t, s, px[:, 0]), np.interp(t, s, px[:, 1])], 1).astype(np.int32)
+        cv2.polylines(img, [pts], False, color, th, cv2.LINE_AA)
+
+
 def draw_curves(img, cam, lane, lane_w):
-    """The estimated lane on the real image: shaded corridor, lane boundaries and the centre line."""
+    """The estimated lane on the real image: shaded corridor, lane boundaries and the centre line.
+    While the lane is lost (only the last centre is held) just a dashed centre line is drawn."""
     center = lane.get("center")
+    if lane["source"].startswith("lost"):
+        px = cam.project(center)
+        if px is not None:
+            dashed(img, px, (0, 160, 255))
+        return
     if center is not None and len(center) > 1:
         lp, rp = cam.project(_shift_polyline(center, -lane_w / 2)), cam.project(_shift_polyline(center, lane_w / 2))
         if lp is not None and rp is not None:
@@ -201,13 +223,17 @@ def draw_curves(img, cam, lane, lane_w):
         cv2.polylines(img, [px], False, (0, 0, 255), 3, cv2.LINE_AA)
 
 
-def draw_classes(img, cls_map):
+def draw_classes(img, cls_map, hood_row=OUT_H):
     color = BEV_COLORS[cls_map]
     m = cls_map > 1                                 # own lane, markings, roadside (road itself stays clear)
     out = img.copy()
     out[m] = cv2.addWeighted(img, 0.5, color, 0.5, 0)[m]
     road = cls_map == 1
     out[road] = cv2.addWeighted(img, 0.75, color, 0.25, 0)[road]
+    if hood_row < OUT_H:                            # ignored bonnet area: darkened, with its top edge marked
+        out[hood_row:] = (out[hood_row:] * 0.35).astype(np.uint8)
+        cv2.line(out, (0, hood_row), (OUT_W, hood_row), (255, 255, 255), 1, cv2.LINE_AA)
+        text(out, "ignored (bonnet)", (OUT_W - 190, min(OUT_H - 8, hood_row + 22)), 0.5, (200, 200, 200), 1)
     return out
 
 
@@ -243,7 +269,11 @@ class VideoLanes:
         cls_map = self.predict(img)
         self.ms = 0.9 * self.ms + 0.1 * (time.perf_counter() - t0) * 1000 if self.n else \
             (time.perf_counter() - t0) * 1000
-        lane = self.est.update(cls_map)
+        lane_cls = cls_map
+        if self.cam.hood_row < OUT_H:                    # the bonnet is not road
+            lane_cls = cls_map.copy()
+            lane_cls[self.cam.hood_row:] = 0
+        lane = self.est.update(lane_cls)
         self.n += 1
         src = lane["source"]
         self.sources[src] = self.sources.get(src, 0) + 1
@@ -252,7 +282,7 @@ class VideoLanes:
         left = img.copy()
         draw_curves(left, self.cam, lane, lane_w)
         text(left, "Real video + our lane", (12, 28), 0.7, (0, 220, 255))
-        right = draw_classes(img, cls_map)
+        right = draw_classes(img, cls_map, self.cam.hood_row)
         text(right, "What the AI sees", (12, 28), 0.7, (0, 220, 255))
         top = np.hstack([left, right])
 
@@ -269,7 +299,8 @@ class VideoLanes:
             text(panel, f"Edge memory: left {fmt(ml)}  right {fmt(mr)}", (x0, 180), 0.6)
         text(panel, f"Frame {self.n}   AI {self.ms:.0f} ms/frame", (x0, 230), 0.6, (200, 200, 200))
         text(panel, "Recorded video: nothing is steered, no score", (x0, 280), 0.55, (170, 170, 170), 1)
-        text(panel, "red = lane centre   blue = lane edges   green = our lane", (x0, 320), 0.55, (170, 170, 170), 1)
+        text(panel, "red = lane centre   blue = lane edges   green = our lane   dashed = lane lost, holding",
+             (x0, 320), 0.5, (170, 170, 170), 1)
         return np.vstack([top, np.hstack([bev, panel])])
 
 
@@ -283,22 +314,29 @@ def calibrate(src, cam):
     cv2.createTrackbar("pitch +15", win, int(round((cam.pitch + 15) * 10)), 300, lambda v: None)
     cv2.createTrackbar("yaw +5", win, int(round((cam.yaw + 5) * 10)), 100, lambda v: None)
     cv2.createTrackbar("crop %", win, int(cam.crop_y * 100), 100, lambda v: None)
+    cv2.createTrackbar("hood %", win, int(round(cam.hood * 100)), 100, lambda v: None)
     cv2.createTrackbar("frame", win, 0, max(1, len(frames) - 1), lambda v: None)
     while True:
         h = max(50, cv2.getTrackbarPos("height cm", win)) / 100
         p = cv2.getTrackbarPos("pitch +15", win) / 10 - 15
         y = cv2.getTrackbarPos("yaw +5", win) / 10 - 5
         c = cv2.getTrackbarPos("crop %", win) / 100
-        if (h, p, y, c) != (cam.height, cam.pitch, cam.yaw, cam.crop_y):
-            cam.set(h, p, y, c)
+        hd = cv2.getTrackbarPos("hood %", win) / 100
+        if (h, p, y, c, hd) != (cam.height, cam.pitch, cam.yaw, cam.crop_y, cam.hood):
+            cam.set(h, p, y, c, hd)
         img = cam.prep(frames[min(cv2.getTrackbarPos("frame", win), len(frames) - 1)])
         draw_grid(img, cam)
-        text(img, f"--height {h:.2f} --pitch {p:.1f} --yaw {y:.1f} --crop-y {c:.2f}", (10, OUT_H - 12), 0.5, th=1)
+        if cam.hood_row < OUT_H:                         # bonnet line: put it where the bonnet starts
+            cv2.line(img, (0, cam.hood_row), (OUT_W, cam.hood_row), (0, 0, 255), 2, cv2.LINE_AA)
+            text(img, "bonnet", (OUT_W - 80, max(16, cam.hood_row - 6)), 0.5, (0, 0, 255), 1)
+        text(img, f"--height {h:.2f} --pitch {p:.1f} --yaw {y:.1f} --crop-y {c:.2f} --hood {hd:.2f}",
+             (10, 20), 0.5, th=1)
         cv2.imshow(win, cv2.resize(img, (OUT_W * 2, OUT_H * 2)))
         if cv2.waitKey(30) & 0xFF in (ord("q"), 27):
             break
     cv2.destroyAllWindows()
-    print(f"\ncamera: --height {cam.height:.2f} --pitch {cam.pitch:.1f} --yaw {cam.yaw:.1f} --crop-y {cam.crop_y:.2f}")
+    print(f"\ncamera: --height {cam.height:.2f} --pitch {cam.pitch:.1f} --yaw {cam.yaw:.1f} --crop-y {cam.crop_y:.2f}"
+          f" --hood {cam.hood:.2f}")
 
 
 def main():
@@ -311,6 +349,8 @@ def main():
     ap.add_argument("--pitch", type=float, default=-6.0, help="camera pitch, degrees (negative = looking down)")
     ap.add_argument("--yaw", type=float, default=0.0, help="small camera yaw correction, degrees")
     ap.add_argument("--crop-y", type=float, default=0.5, help="which band of the image to keep: 0 = top, 1 = bottom")
+    ap.add_argument("--hood", type=float, default=1.0,
+                    help="where the bonnet starts, as a fraction of the image height (1 = no bonnet)")
     ap.add_argument("--calibrate", action="store_true", help="line up the camera with sliders, then exit")
     ap.add_argument("--fps", type=float, default=None, help="frame rate (default: from the video, or 10 = CADC)")
     ap.add_argument("--start", type=int, default=0, help="first frame")
@@ -333,7 +373,7 @@ def main():
         K, D = load_calib(args.calib)
     else:
         K, D = default_K(w, h, args.fov), None
-    cam = CameraModel(w, h, K, D, args.height, args.pitch, args.yaw, args.crop_y)
+    cam = CameraModel(w, h, K, D, args.height, args.pitch, args.yaw, args.crop_y, args.hood)
 
     if args.calibrate:
         calibrate(src, cam)
