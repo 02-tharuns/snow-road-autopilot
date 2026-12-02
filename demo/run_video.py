@@ -256,9 +256,10 @@ def draw_bev(cam, lane, h_out):
 class VideoLanes:
     """One frame in -> 1280x720 canvas out: [video + curves | AI classes] over [bird's-eye | info]."""
 
-    def __init__(self, cam, predict, label, lanes="ego", fps=10.0, lane_smooth=0.35, keep_right=0.7):
+    def __init__(self, cam, predict, label, lanes="ego", fps=10.0, lane_smooth=0.35, keep_right=0.7,
+                 max_lane_w=5.5):
         self.cam, self.predict, self.label = cam, predict, label
-        self.est = LaneEstimator(cam.bev, mode=lanes, smooth=lane_smooth, keep_right_m=keep_right,
+        self.est = LaneEstimator(cam.bev, mode=lanes, smooth=lane_smooth, keep_right_m=keep_right, max_lane_w=max_lane_w,
                                  mem_rate=min(0.2, 0.03 * 20.0 / fps))   # same memory time as at 20 FPS
         self.n, self.ms = 0, 0.0
         self.sources = {}
@@ -360,6 +361,8 @@ def main():
                     help="ego = our method, markings = painted lines only (conventional)")
     ap.add_argument("--lane-smooth", type=float, default=0.35)
     ap.add_argument("--keep-right", type=float, default=0.7)
+    ap.add_argument("--max-lane-width", type=float, default=5.5,
+                    help="own lane wider than this (m) is treated as the whole road; 4.6 in CARLA, real snowy lanes look wider")
     ap.add_argument("--label", default=None)
     ap.add_argument("--video", default=None, help="output video (default video_<label>.mp4)")
     ap.add_argument("--no-show", action="store_true", help="don't open a window, only write the video")
@@ -386,7 +389,7 @@ def main():
     fps = args.fps or src.fps or 10.0
     label = args.label or f"{os.path.basename(args.model.rstrip(chr(92) + '/'))} on real video"
     pipe = VideoLanes(cam, lambda img: perception.predict(img)[0], label, args.lanes, fps,
-                      args.lane_smooth, args.keep_right)
+                      args.lane_smooth, args.keep_right, args.max_lane_width)
 
     video_path = args.video or "video_" + re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") + ".mp4"
     writer = cv2.VideoWriter(video_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (2 * OUT_W, 2 * OUT_H))
