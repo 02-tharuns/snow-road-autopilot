@@ -471,6 +471,34 @@ the GPU was capped at 40 W.
 
 ## 8. Setup
 
+### Setup on a new PC (checklist)
+
+Windows with an NVIDIA RTX GPU. Keep everything in one parent folder; the launcher and the `.bat` files then find
+CARLA and the Python environment by themselves:
+
+```
+C:\Pulsemo\                  (any name)
+├── snowdrive\               ← git clone of this repository
+│   ├── .venv\               ← Python environment (step 4, not in git)
+│   └── models\              ← trained models (copy, not in git)
+└── WindowsNoEditor\         ← CARLA 0.9.15 (+ AdditionalMaps for Town06 / Town07)
+```
+
+- [ ] **Clone** the repository into the parent folder: `git clone https://github.com/02-tharuns/snow-road-autopilot snowdrive`
+- [ ] **CARLA 0.9.15** into `WindowsNoEditor` next to it (steps 1–3 below). Anywhere else works too: pick
+      `CarlaUE4.exe` once with the **…** button in the launcher, it is remembered.
+- [ ] **Python 3.10 from python.org** and the `.venv` (step 4 below), about 10 minutes.
+- [ ] **Models**: copy the `models` folder (`snow_roadside`, `baseline`, `snow`) from the RTX 5060 laptop into
+      `snowdrive\models`. They are too large for git; to share them, zip the folder and attach it to a GitHub Release.
+- [ ] **Start**: double-click `run_gui.bat`. The Simulator box shows the Python found (green dot, "GPU") and the
+      CARLA path; **Start CARLA**, then **Run demo**.
+- [ ] Optional, for real video: copy a CADC sequence (`image_00` folder + the date's `calib` folder).
+
+Data collection (`run_collect*.bat`) and training write to `C:\Pulsemo\data` by default; change `OUT` in the `.bat`
+files or `--data` / `--out` if the PC uses other folders.
+
+### Step by step
+
 1. Download **`CARLA_0.9.15.zip`** (the Windows **package**, not "Source code") from the links in the release
    description at <https://github.com/carla-simulator/carla/releases/tag/0.9.15>. Extract it to e.g. `C:\Pulsemo\WindowsNoEditor`.
 2. If CARLA reports **"DirectX Runtime required"**, install Microsoft's DirectX End-User Runtime
@@ -500,7 +528,7 @@ Double-click **`run_gui.bat`** (or run `python -m gui.launcher` from the project
 
 | Area | What it does |
 |---|---|
-| **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360 |
+| **1 · Simulator** | Shows whether CARLA is running (green / red); **Start CARLA** launches it at 640×360. Shows the CARLA path and the Python environment used for the runs (found automatically; **…** to choose another, remembered) |
 | **2 · Scenario** | Car: **ours**, **conventional**, or **both** (one after the other); map; start point (seed, 🎲 random); run length; cruise speed; **what to do at junctions** (straight / random / left / right / camera only). Each map fills in sensible defaults |
 | **3 · Snow** | Final snow level, seconds of clear road first, seconds for the snow to come in; live window on/off |
 | **Run demo** | Runs the drive(s); the output and a **results table** (green = never left the lane, red = left the lane) appear on the right. Double-click a result to play its video |

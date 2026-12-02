@@ -127,6 +127,20 @@ def check_python(exe):
     return False, msg[:120]
 
 
+def find_carla():
+    """CarlaUE4.exe: the one used last time, else one next to the project folder (WindowsNoEditor, CARLA*),
+    else the usual install places. Returns the best guess even if it does not exist (the … button fixes it)."""
+    parent = os.path.dirname(ROOT)
+    cands = [load_settings().get("carla")]
+    for pat in ("WindowsNoEditor", "CARLA*", os.path.join("CARLA*", "WindowsNoEditor")):
+        cands += [os.path.join(d, "CarlaUE4.exe") for d in sorted(glob.glob(os.path.join(parent, pat)))]
+    cands += [DEFAULT_CARLA, r"C:\carla\WindowsNoEditor\CarlaUE4.exe", r"C:\CARLA_0.9.15\WindowsNoEditor\CarlaUE4.exe"]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return os.path.normpath(c)
+    return load_settings().get("carla") or DEFAULT_CARLA
+
+
 def python_exe():
     """The project's Python for the runs (found at startup), console version."""
     return _python or _console(sys.executable)
@@ -193,6 +207,9 @@ class Launcher(tk.Tk):
         self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
         self.after(100, self._pump)
         self.after(500, self._check_carla)
+        if not os.path.isfile(self.carla_path.get()):
+            self._write("CarlaUE4.exe not found: pick it once with the … button under Start CARLA "
+                        "(it is remembered).\n", "err")
         self.py_ok = False
         threading.Thread(target=self._find_python, args=(python_candidates,), daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -233,7 +250,7 @@ class Launcher(tk.Tk):
         self.carla_txt = ttk.Label(row, text="CARLA not running")
         self.carla_txt.pack(side="left", padx=4)
         ttk.Button(box, text="Start CARLA", command=self._start_carla).pack(fill="x", pady=(8, 0))
-        self.carla_path = tk.StringVar(value=DEFAULT_CARLA)
+        self.carla_path = tk.StringVar(value=find_carla())
         prow = ttk.Frame(box)
         prow.pack(fill="x", pady=(6, 0))
         ttk.Entry(prow, textvariable=self.carla_path, width=30).pack(side="left", fill="x", expand=True)
@@ -411,7 +428,8 @@ class Launcher(tk.Tk):
     def _pick_carla(self):
         p = filedialog.askopenfilename(title="CarlaUE4.exe", filetypes=[("CARLA", "CarlaUE4.exe"), ("exe", "*.exe")])
         if p:
-            self.carla_path.set(p)
+            self.carla_path.set(os.path.normpath(p))
+            save_settings(carla=os.path.normpath(p))          # remembered for the next start
 
     def _start_carla(self):
         exe = self.carla_path.get()
@@ -419,8 +437,9 @@ class Launcher(tk.Tk):
             messagebox.showinfo("CARLA", "CARLA is already running.")
             return
         if not os.path.exists(exe):
-            messagebox.showerror("CARLA", f"Not found:\n{exe}")
+            messagebox.showerror("CARLA", f"Not found:\n{exe}\n\nPick CarlaUE4.exe with the … button.")
             return
+        save_settings(carla=exe)
         subprocess.Popen([exe, "-ResX=640", "-ResY=360"], cwd=os.path.dirname(exe))
         self._write("Starting CARLA... (the dot turns green when it is ready, ~20-60 s)\n", "cmd")
 

@@ -1,7 +1,9 @@
 @echo off
 REM Extra training data: sharp bends and single-path corners, from the TRAINING towns only
 REM (Town02 stays unseen). One fresh CARLA per town, at most ~4 minutes of collecting per town.
-set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
+rem CARLA: next to the project folder (e.g. C:\Pulsemo\WindowsNoEditor), else the usual place.
+set CARLA=%~dp0..\WindowsNoEditor\CarlaUE4.exe
+if not exist "%CARLA%" set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
 set OUT=C:\Pulsemo\data\bends
 set FRAMES=500
 

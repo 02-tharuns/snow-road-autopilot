@@ -5,7 +5,9 @@ REM can crash when it switches maps.
 REM Usage:  run_collect.bat                -> all towns
 REM         run_collect.bat Town05 Town02  -> only the towns you list
 
-set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
+rem CARLA: next to the project folder (e.g. C:\Pulsemo\WindowsNoEditor), else the usual place.
+set CARLA=%~dp0..\WindowsNoEditor\CarlaUE4.exe
+if not exist "%CARLA%" set CARLA=C:\Pulsemo\WindowsNoEditor\CarlaUE4.exe
 set OUT=C:\Pulsemo\data\raw
 set FRAMES=2000
 
